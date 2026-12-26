@@ -2,6 +2,14 @@ import type { ActionUnit, StatusInput } from './action';
 import type { DamageSchool, FiveStats } from './combat';
 import type { ArenaConfig, SpatialEntity, Vec2 } from './spatial';
 
+/** 斩杀加成配置：目标当前血量百分比低于阈值时放大本次伤害。 */
+export interface SkillExecuteConfig {
+  /** 血量阈值（0~1，目标 hp / maxHp 严格低于该值时触发）。 */
+  thresholdPct: number;
+  /** 触发后的伤害倍率（1.8 表示 ×1.8）。 */
+  multiplier: number;
+}
+
 /** 技能伤害子契约（进入 7 步伤害结算管线所需的最小配置）。 */
 export interface SkillDamageConfig {
   baseDmg: number;
@@ -10,6 +18,8 @@ export interface SkillDamageConfig {
   ratio: number;
   school: DamageSchool;
   dodgeable: boolean;
+  /** 残血斩杀加成（可选）。 */
+  execute?: SkillExecuteConfig;
 }
 
 /** 技能硬控子契约（走 statusResist 与连控 DR）。 */
@@ -97,10 +107,54 @@ export interface SummonSkillEffect {
 /** 纯状态技能效果。 */
 export interface StatusSkillEffect {
   kind: 'status';
-  target: 'self' | 'enemy';
+  target: 'self' | 'enemy' | 'lowest-ally';
   statuses: readonly StatusInput[];
   /** target='enemy' 时选取最近敌人的搜索范围（px）。 */
   range?: number;
+}
+
+/** 位移模式：朝目标突进 / 带伪 Z 轴跳劈 / 反向后撤。 */
+export type DashMode = 'DASH_TO_TARGET' | 'LEAP_TO_TARGET' | 'BACKSTEP';
+
+/** 位移技能效果（位移终点统一经 clampToArena 钳位，防穿墙/穿柱）。 */
+export interface DashSkillEffect {
+  kind: 'dash';
+  mode: DashMode;
+  /** backstep 后撤距离；dash/leap 最大位移距离（px）。 */
+  distance?: number;
+  /** dash/leap 终点与目标保持的圆心距离（px）。 */
+  stopDistance?: number;
+  /** leap 起始高度（px）与初始垂直速度（px/s）。 */
+  leapZ?: number;
+  leapVz?: number;
+  /** 落地/突进后对范围内敌方生效的攻击范围（px，<= 0 不结算命中）。 */
+  range?: number;
+  damage?: SkillDamageConfig;
+  knockback?: { distance: number };
+  hardControl?: SkillHardControlConfig;
+  statuses?: readonly StatusInput[];
+  /** 位移完成后对施法者自身施加的状态（如后撤附带格挡）。 */
+  selfStatuses?: readonly StatusInput[];
+}
+
+/** 净化技能效果：调用 cleanseDebuffs 移除可净化 Debuff 与眩晕。 */
+export interface CleanseSkillEffect {
+  kind: 'cleanse';
+  target: 'self' | 'lowest-ally';
+}
+
+/** 开局常驻质变被动（在 runBattle 初始化时应用一次）。 */
+export interface PassiveSkillEffect {
+  kind: 'passive';
+  summonCapBonus?: number;
+  lifestealRateBonus?: number;
+  thornsRateBonus?: number;
+  critRateBonus?: number;
+  hasteBonus?: number;
+  healShieldMultBonus?: number;
+  physAtkBonus?: number;
+  magicAtkBonus?: number;
+  moveSpeedBonus?: number;
 }
 
 export type SkillEffect =
@@ -110,7 +164,10 @@ export type SkillEffect =
   | HealSkillEffect
   | ShieldSkillEffect
   | SummonSkillEffect
-  | StatusSkillEffect;
+  | StatusSkillEffect
+  | DashSkillEffect
+  | CleanseSkillEffect
+  | PassiveSkillEffect;
 
 /** 轻量级技能契约：供主循环驱动动作状态机与实体生成。 */
 export interface SkillDef {
@@ -142,6 +199,8 @@ export interface BattleUnit extends ActionUnit, SpatialEntity {
   despawned: boolean;
   /** 死亡事件/清场是否已处理（防重复发射 UNIT_DEATH）。 */
   deathHandled: boolean;
+  /** 开局常驻被动是否已应用（首次入账初始化时置位，保证只应用一次）。 */
+  passiveApplied?: boolean;
 }
 
 /** 弹道实体。 */

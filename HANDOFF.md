@@ -1,7 +1,7 @@
 # HANDOFF.md — arena-wind-tunnel
 
 ## 当前阶段
-Phase 1 · **Slice 4 已完成并封版**（下一切片：Slice 5）
+Phase 1 · **Slice 5 已完成并封版**（下一切片：Slice 6）
 
 ## 已完成切片
 
@@ -72,7 +72,29 @@ Phase 1 · **Slice 4 已完成并封版**（下一切片：Slice 5）
   - `npm test`：60 / 60 通过
   - 零 `Math.random()`、零 `Date.now()`、零 `any`
 
-## 下一切片（Slice 5）
-- 目标：5 大标准职业 × 结构化随机 6 技能池（每职业 8～10 技能供抽取，约 45 技能），覆盖近战/弹道/区域/治疗/护盾/召唤/位移/状态等技能数据与意图标签。
-- 约束：继续遵守单切片推进，严禁提前实现 Slice 6+（Utility AI、千场风洞等）。
+### Slice 5：5 大职业原型 × 45 技能池与确定性英雄构筑生成器
+- 完成文件：
+  - `src/types/skills.ts`：`ArchetypeId`、`SkillSlot`、`SkillIntent`（10 标签含 `CLEANSE`）、`ArchetypeConfig`、`PoolSkillDef`、`HeroBuildOptions`、`HeroBuild`
+  - `src/config/archetypes.ts`：5 大职业精确五维面板（`pDef/mDef`，死灵 `summonCap = 3`）
+  - `src/config/skills.ts`：45 技能池（每职业 `1 BASIC + 2 MOBILITY + 4 CORE + 2 ULTIMATE`），覆盖近战/弹道/区域/治疗/护盾/召唤/位移/净化/状态/开局常驻被动
+  - `src/types/entities.ts`：新增 `SkillExecuteConfig`、`DashSkillEffect`（`DASH_TO_TARGET`/`LEAP_TO_TARGET`/`BACKSTEP`）、`CleanseSkillEffect`、`PassiveSkillEffect` 与 `BattleUnit.passiveApplied`
+  - `src/core/entities.ts`：`applyInitialPassives`（挂 `ensureUnitStat` 首次调用、`passiveApplied` 防重入）、`resolveExecuteMultiplier`（残血严格 `< thresholdPct` 同乘 `baseDmg`/`scalingStat`）、`activateDashSkill`、`activateCleanseSkill`（复用 `cleanseDebuffs` + `STATUS_EXPIRE`）；`shield` 技能最终护盾值吃 `healShieldMult × suddenDeathHealMult`；技能 `hot` 施加瞬间按施法者 `healShieldMult` 预乘快照
+  - `src/core/roster.ts`：`generateHeroBuild` 确定性无放回抽 6 技能（5 次 PRNG）+ 可选零和五维波动（9 次 PRNG，默认关闭）；默认 `energy = BALANCE.action.defaultInitialEnergy (30)`
+  - `tests/skills-archetypes.test.ts`：静态完整性、确定性盲盒抽签、45 技能全量引擎冒烟与关键机制专项（位移/净化/打断大奶/斩杀/死灵被动/召唤溢出/5 被动/厚盾与 HoT 倍率）共 19 项
+- 已固化规则（同步写入 `docs/spec.md`）：
+  - 五维面板与 45 技能池骨架；所有时间参数 50ms 对齐；意图标签合法不重复且 10 标签全覆盖；每职业 1 个开局常驻质变被动（全零时间/耗能、`ignoresGcd`）。
+  - 被动大招可抽可主动释放为空操作；**Slice 6 Utility AI 必须过滤 `effect.kind === 'passive'`，永不主动施放被动**。
+  - 净化复用 `cleanseDebuffs` 并对每个移除状态发 `STATUS_EXPIRE`；位移三模式终点统一 `clampToArena`、ACTIVE 帧一次性到达不新增事件、跳劈同帧设 `z/vz` 并立即结算落点命中；斩杀严格 `< thresholdPct` 同乘伤害与缩放属性。
+  - `shield` 技能最终护盾值 `Math.round(baseAmount * caster.derived.healShieldMult * suddenDeathHealMult)`（神官「圣光厚盾」基础值 180 → 34 SPI 下 272 盾，30s 死斗 ×0.75 = 204）；技能施加 `hot` 时按 `Math.round(baseHealPerTick * caster.derived.healShieldMult)` 预乘快照，心跳不再重复乘倍率。
+  - 目标选择：`lowest-ally` 含自身（血量百分比最低，平手按 unitId 字典序）；自动索敌/范围筛选按距离升序、平手按 unitId 字典序；后撤远离最近敌方。
+  - `generateHeroBuild` 默认 `energy = BALANCE.action.defaultInitialEnergy (30)`、`unitId = ${archetype}-hero`、`teamId = team-a`、坐标 `(200, 250)`；PRNG 消费顺序 5（抽技能）+ 9（开启波动）；未知职业抛错。
+  - `statMod` 暂未落地到属性结算，45 技能不使用 `statMod`。
+- 验收记录：
+  - `npx tsc --noEmit`：通过
+  - `npm test`：79 / 79 通过（既有 60 + Slice 5 共 19）
+  - 零 `Math.random()`、零 `Date.now()`、零 `any`
+
+## 下一切片（Slice 6）
+- 目标：Utility AI（3 轴性格 + 怪癖 + 技能意图评分）与 1v1 完整可运行对局。
+- 约束：单切片推进，严禁提前实现 Slice 7；Utility AI 必须过滤 `effect.kind === 'passive'`，永不主动施放被动。
 

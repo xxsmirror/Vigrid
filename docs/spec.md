@@ -73,8 +73,18 @@
 - **撞墙事件**：`applyKnockback` 不直接改写 `drState`；技能击退撞墙由 `performKnockback` 追加 `applyHardControl` 复算 `cc`，同时发 `WALL_SLAM`（含 `stunAppliedMs`）与 `STATUS_APPLY`；`WALL_SLAM` 伤害只记统计并在事件中携带，不额外补发 `DAMAGE`。
 - **心跳与治疗事件**：`HEAL` 仅在 `actualHeal > 0` 时发射（满血心跳不产生 `HEAL(0)`）；心跳自然回血 `sourceId = null`，HoT 的 `sourceId` 取状态来源、缺省为受疗者自身；DoT 致命在事件/统计中记为 `sourceKind: 'dot'`、`isSecondary: true`、`attackerUnitId: null`。
 
+### 职业原型、技能池与构筑生成约定（Slice 5 固化）
+- **职业面板与技能池**：5 大职业五维总和恒为 100（精确面板见 `src/config/archetypes.ts`）；每职业 9 技能（`1 BASIC + 2 MOBILITY + 4 CORE + 2 ULTIMATE`）共 45 技能，ID/名称全局唯一、`windupMs/recoveryMs/cooldownMs` 对齐 50ms，每技能至少 1 个意图标签且 10 个标签全覆盖；每职业恰 1 个开局常驻质变被动（ULTIMATE 槽位，全零时间/耗能、`ignoresGcd`）。
+- **开局常驻被动入口**：`applyInitialPassives` 挂载在 `ensureUnitStat` 首次调用（`runBattle` 初始化每个单位必调），`passiveApplied` 防重入，不修改 `engine.ts`；被动大招可被构筑抽到，主动释放为空操作（仅发 `CAST_ACTIVATE`）；**Slice 6 Utility AI 必须过滤 `effect.kind === 'passive'`，永不主动施放被动**。
+- **净化技能**：复用 Slice 3 `cleanseDebuffs`，对每个被移除状态发 `STATUS_EXPIRE { targetId, statusId, kind }`，不新增事件类型。
+- **位移技能**：`DASH_TO_TARGET` / `LEAP_TO_TARGET` / `BACKSTEP`；`BACKSTEP` 远离最近敌方（无敌人时反向 `moveDir`，否则 `{-1,0}`），突进/跳劈选最近敌方并停在 `stopDistance` 外（`travel = min(max(0, dist - stopDistance), distance)`）；终点统一 `clampToArena` 防穿墙/穿柱；位移在 ACTIVE 帧一次性到达且不新增事件；跳劈同帧设 `z = max(z, leapZ)`、`vz = max(vz, leapVz)` 并立即结算落点范围内命中。
+- **斩杀加成**：目标 `hp / maxHp` 严格 `< thresholdPct` 才触发，`baseDmg` 与 `scalingStat` 同乘 `multiplier`（不改变浮动/暴击/防御管线），等于阈值不触发。
+- **目标选择**：`lowest-ally` 含施法者自身（当前血量百分比最低，平手按 unitId 字典序）；自动索敌与范围筛选按距离升序、平手按 unitId 字典序。
+- **护盾与 HoT 倍率**：`shield` 技能最终护盾值 `Math.round(baseAmount * caster.derived.healShieldMult * suddenDeathHealMult)`（同时吃施法者 SPI 倍率与 25s 后死斗衰减；神官「圣光厚盾」基础值 `180`，34 SPI 下约 `272` 盾，30s 死斗 ×0.75 后为 `204`）；技能施加 `hot` 状态时在施加瞬间以 `Math.round(baseHealPerTick * caster.derived.healShieldMult)` 预乘快照，后续 500ms 心跳统一吃死斗衰减与创伤上限、不再重复乘倍率；`statMod` 暂未落地到属性结算，45 技能不使用 `statMod`。
+- **构筑生成器**：`generateHeroBuild(archetype, prng, options?)` 从本职业池无放回抽 `1 BASIC + 1 MOBILITY + 3 CORE + 1 ULTIMATE`（按槽位骨架依次消费 5 次 PRNG，结果按池内原序输出）；默认 `unitId = ${archetype.toLowerCase()}-hero`、`teamId = 'team-a'`、坐标 `(200, 250)`、`energy = BALANCE.action.defaultInitialEnergy (30)`（满能量开局需显式传 `energy: 100`）；五维零和波动默认关闭，`variance: true` 时额外消费 9 次 PRNG（3 轮 from/to/delta，每轮转移 1~2 点），总和恒 100、单项 ≥5、单次偏离 ≤6；未知职业抛错。
+
 ## 4. 首批 5 大标准测试职业与 6 技能骨架
-每名英雄拥有固定骨架：**1 普攻 + 1 位移/战术 + 3 核心主动 + 1 质变被动/大招**。每个技能均绑定 AI 意图标签（`intent: BURST | SUSTAIN | CC | GAP_CLOSE | KITE | SHIELD | HEAL | SUMMON | EXECUTE`），供 Utility AI 统一评分。
+每名英雄拥有固定骨架：**1 普攻 + 1 位移/战术 + 3 核心主动 + 1 质变被动/大招**。每个技能均绑定 AI 意图标签（`intent: BURST | SUSTAIN | CC | GAP_CLOSE | KITE | SHIELD | HEAL | CLEANSE | SUMMON | EXECUTE`），供 Utility AI 统一评分。
 
 | 职业原型 | 核心五维偏向 | 战斗定位与测试重点 |
 |---|---|---|

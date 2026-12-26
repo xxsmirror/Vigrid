@@ -1,5 +1,5 @@
 import { BALANCE } from '../config/balance';
-import { applyStatus, applyHardControl } from './status';
+import { applyStatus, applyHardControl, cleanseDebuffs } from './status';
 import { resolveDamage, resolveHeal } from './damage';
 import {
   AIRBORNE_PASS_Z,
@@ -7,7 +7,7 @@ import {
   clampToArena,
 } from './physics';
 import { deriveStats, INITIAL_DR_STATE, computeSuddenDeath, roundTo50 } from './stats';
-import type { StatusInput, HardControlResult } from '../types/action';
+import type { StatusInput, HardControlResult, StatusKind } from '../types/action';
 import type {
   CombatantSlice,
   DamageResult,
@@ -96,6 +96,57 @@ export function isUnitAlive(unit: BattleUnit): boolean {
   return !unit.despawned && unit.hp > 0 && unit.actionState !== 'DEAD';
 }
 
+/**
+ * 应用开局常驻质变被动（由单位首次入账初始化时调用，标记 passiveApplied 保证仅一次）。
+ * 支持召唤上限 / 吸血 / 反伤 / 暴击 / 急速 / 治疗护盾倍率 / 攻击力 / 移速加成。
+ */
+export function applyInitialPassives(unit: BattleUnit): void {
+  if (unit.passiveApplied) return;
+  unit.passiveApplied = true;
+
+  for (const skill of unit.skills) {
+    if (skill.effect.kind !== 'passive') continue;
+    const passive = skill.effect;
+    if (passive.summonCapBonus !== undefined) {
+      unit.summonCap = Math.max(0, unit.summonCap + passive.summonCapBonus);
+    }
+    if (passive.lifestealRateBonus !== undefined) {
+      unit.lifestealRate = Math.max(0, unit.lifestealRate + passive.lifestealRateBonus);
+    }
+    if (passive.thornsRateBonus !== undefined) {
+      unit.thornsRate = Math.max(0, unit.thornsRate + passive.thornsRateBonus);
+    }
+    if (passive.critRateBonus !== undefined) {
+      const agiCfg = BALANCE.stats.agi;
+      unit.critRate = Math.min(
+        agiCfg.critRateMax,
+        Math.max(agiCfg.critRateMin, unit.critRate + passive.critRateBonus),
+      );
+    }
+    if (passive.hasteBonus !== undefined) {
+      unit.derived.haste = Math.max(0, unit.derived.haste + passive.hasteBonus);
+    }
+    if (passive.healShieldMultBonus !== undefined) {
+      unit.derived.healShieldMult = Math.max(
+        0,
+        unit.derived.healShieldMult + passive.healShieldMultBonus,
+      );
+    }
+    if (passive.physAtkBonus !== undefined) {
+      unit.derived.physAtk = Math.max(0, unit.derived.physAtk + passive.physAtkBonus);
+    }
+    if (passive.magicAtkBonus !== undefined) {
+      unit.derived.magicAtk = Math.max(0, unit.derived.magicAtk + passive.magicAtkBonus);
+    }
+    if (passive.moveSpeedBonus !== undefined) {
+      unit.derived.moveSpeed = Math.max(
+        0,
+        unit.derived.moveSpeed + passive.moveSpeedBonus,
+      );
+    }
+  }
+}
+
 /** 发射事件（录制关闭时静默忽略）。 */
 export function emitEvent(state: BattleState, event: BattleEvent): void {
   if (state.events) state.events.push(event);
@@ -117,6 +168,8 @@ export function ensureUnitStat(
   state: BattleState,
   unit: BattleUnit,
 ): UnitStatAccumulator {
+  // runBattle 初始化对每个初始单位调用本函数：在此顺带应用一次开局常驻被动。
+  applyInitialPassives(unit);
   let stat = state.stats[unit.id];
   if (!stat) {
     stat = {
@@ -461,7 +514,20 @@ function resolveScalingStat(caster: BattleUnit, damage: SkillDamageConfig): numb
   return 0;
 }
 
-/** 用技能伤害配置对目标结算一次主伤害。 */
+/** 斩杀倍率：目标当前血量百分比严格低于阈值时返回放大倍率，否则 1。 */
+function resolveExecuteMultiplier(
+  damage: SkillDamageConfig,
+  target: BattleUnit,
+): number {
+  const execute = damage.execute;
+  if (!execute) return 1;
+  const threshold = Math.min(1, Math.max(0, execute.thresholdPct));
+  const multiplier = Math.max(0, execute.multiplier);
+  const ratio = target.hp / Math.max(1, target.maxHp);
+  return ratio < threshold ? multiplier : 1;
+}
+
+/** 用技能伤害配置对目标结算一次主伤害（含可选残血斩杀加成）。 */
 function applySkillDamage(
   state: BattleState,
   caster: BattleUnit,
@@ -470,6 +536,7 @@ function applySkillDamage(
   sourceKind: DamageSourceKind,
   damage: SkillDamageConfig,
 ): DamageResult {
+  const executeMult = resolveExecuteMultiplier(damage, target);
   return applyDamageToTarget({
     state,
     attacker: caster,
@@ -478,8 +545,8 @@ function applySkillDamage(
     skillId,
     sourceKind,
     target,
-    baseDmg: damage.baseDmg,
-    scalingStat: resolveScalingStat(caster, damage),
+    baseDmg: damage.baseDmg * executeMult,
+    scalingStat: resolveScalingStat(caster, damage) * executeMult,
     ratio: damage.ratio,
     school: damage.school,
     dodgeable: damage.dodgeable,
@@ -513,9 +580,74 @@ function applySkillStatuses(
 ): void {
   const sourceId = caster?.id ?? null;
   const buffMult = caster ? caster.derived.buffDurationMult : 1;
+  const healMult = caster ? caster.derived.healShieldMult : 1;
   for (const status of statuses) {
-    applyStatusWithEvent(state, target, status, sourceId, buffMult);
+    // HoT 施加瞬间按施法者 healShieldMult 预乘快照，心跳内不再重复乘倍率。
+    const resolved: StatusInput =
+      status.kind === 'hot'
+        ? {
+            ...status,
+            healPerHeartbeat: Math.round(
+              Math.max(0, status.healPerHeartbeat) * healMult,
+            ),
+          }
+        : status;
+    applyStatusWithEvent(state, target, resolved, sourceId, buffMult);
   }
+}
+
+/** 单个命中目标的结算包（伤害/击退/硬控/状态）。 */
+interface HitEffectBundle {
+  damage?: SkillDamageConfig;
+  knockback?: { distance: number };
+  hardControl?: SkillHardControlConfig;
+  statuses?: readonly StatusInput[];
+}
+
+/** 统一按“伤害 → 击退 → 硬控 → 状态”顺序结算单个命中目标。 */
+function applyHitEffects(
+  state: BattleState,
+  caster: BattleUnit,
+  target: BattleUnit,
+  skillId: string,
+  effects: HitEffectBundle,
+): void {
+  if (!isUnitAlive(target)) return;
+  if (effects.damage) {
+    applySkillDamage(state, caster, target, skillId, 'skill', effects.damage);
+  }
+  if (!isUnitAlive(target)) return;
+  if (effects.knockback) {
+    performKnockback(state, caster, target, skillId, effects.knockback.distance);
+  }
+  if (!isUnitAlive(target)) return;
+  if (effects.hardControl) {
+    applySkillHardControl(state, caster, target, skillId, effects.hardControl);
+  }
+  if (isUnitAlive(target) && effects.statuses && effects.statuses.length > 0) {
+    applySkillStatuses(state, caster, target, effects.statuses);
+  }
+}
+
+/** 按距离升序（平手按 id 字典序）筛选施法者范围内敌方。 */
+function collectEnemiesInRange(
+  state: BattleState,
+  caster: BattleUnit,
+  range: number,
+): BattleUnit[] {
+  return state.units
+    .filter(
+      (unit) =>
+        isUnitAlive(unit) &&
+        unit.teamId !== caster.teamId &&
+        distanceBetween(caster, unit) <= range,
+    )
+    .sort((a, b) => {
+      const da = distanceBetween(caster, a);
+      const db = distanceBetween(caster, b);
+      if (da !== db) return da - db;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
 }
 
 /** 寻找朝向目标的方向；坐标完全重合时退回施法者朝向/默认 +x。 */
@@ -1299,8 +1431,106 @@ function performKnockback(
   }
 }
 
+/** 位移技能：计算落点（终点统一 clampToArena，防穿墙/穿柱）并结算落地范围命中。 */
+function activateDashSkill(
+  state: BattleState,
+  caster: BattleUnit,
+  skillId: string,
+  effect: Extract<SkillEffect, { kind: 'dash' }>,
+): void {
+  const target = findNearestEnemy(state, caster);
+
+  if (effect.mode === 'BACKSTEP') {
+    let dir: Vec2;
+    if (target) {
+      const to = directionTo(caster, target);
+      dir = { x: -to.x, y: -to.y };
+    } else {
+      const moveLen = Math.hypot(caster.moveDir.x, caster.moveDir.y);
+      dir =
+        moveLen > 0
+          ? { x: -caster.moveDir.x / moveLen, y: -caster.moveDir.y / moveLen }
+          : { x: -1, y: 0 };
+    }
+    const distance = Math.max(0, effect.distance ?? 0);
+    caster.x += dir.x * distance;
+    caster.y += dir.y * distance;
+    clampToArena(caster, state.arena);
+  } else {
+    const maxDistance = Math.max(0, effect.distance ?? 240);
+    const stopDistance = Math.max(0, effect.stopDistance ?? 60);
+    let dir: Vec2;
+    let travel: number;
+    if (target) {
+      dir = directionTo(caster, target);
+      const gap = Math.max(0, distanceBetween(caster, target) - stopDistance);
+      travel = Math.min(gap, maxDistance);
+    } else {
+      const moveLen = Math.hypot(caster.moveDir.x, caster.moveDir.y);
+      dir =
+        moveLen > 0
+          ? { x: caster.moveDir.x / moveLen, y: caster.moveDir.y / moveLen }
+          : { x: 1, y: 0 };
+      travel = maxDistance;
+    }
+    caster.x += dir.x * travel;
+    caster.y += dir.y * travel;
+
+    if (effect.mode === 'LEAP_TO_TARGET') {
+      const leapZ = Math.max(0, effect.leapZ ?? 50);
+      const leapVz = Math.max(0, effect.leapVz ?? 320);
+      caster.z = Math.max(caster.z, leapZ);
+      caster.vz = Math.max(caster.vz, leapVz);
+    }
+    clampToArena(caster, state.arena);
+  }
+
+  if (effect.selfStatuses && effect.selfStatuses.length > 0) {
+    applySkillStatuses(state, caster, caster, effect.selfStatuses);
+  }
+
+  const range = Math.max(0, effect.range ?? 0);
+  if (range <= 0) return;
+
+  const targets = collectEnemiesInRange(state, caster, range);
+  for (const hit of targets) {
+    applyHitEffects(state, caster, hit, skillId, {
+      damage: effect.damage,
+      knockback: effect.knockback,
+      hardControl: effect.hardControl,
+      statuses: effect.statuses,
+    });
+  }
+}
+
+/** 净化技能：调用 Slice 3 cleanseDebuffs 并为被移除状态发 STATUS_EXPIRE。 */
+function activateCleanseSkill(
+  state: BattleState,
+  caster: BattleUnit,
+  effect: Extract<SkillEffect, { kind: 'cleanse' }>,
+): void {
+  const target = resolveAllyTarget(state, caster, effect.target);
+  if (!target) return;
+
+  const kinds = new Map<string, StatusKind>();
+  for (const status of target.statuses) {
+    kinds.set(status.id, status.kind);
+  }
+
+  const result = cleanseDebuffs(target);
+  for (const removedId of result.removedIds) {
+    emitEvent(state, {
+      ...eventBase(state),
+      type: 'STATUS_EXPIRE',
+      targetId: target.id,
+      statusId: removedId,
+      kind: kinds.get(removedId) ?? null,
+    });
+  }
+}
+
 /**
- * 在 ACTIVE 判定帧结算技能效果（近战/弹道/区域/治疗/护盾/召唤/状态）。
+ * 在 ACTIVE 判定帧结算技能效果（近战/弹道/区域/治疗/护盾/召唤/状态/位移/净化/被动）。
  */
 export function activateSkill(
   state: BattleState,
@@ -1311,36 +1541,14 @@ export function activateSkill(
 
   switch (effect.kind) {
     case 'melee': {
-      const targets = state.units
-        .filter(
-          (unit) =>
-            isUnitAlive(unit) &&
-            unit.teamId !== caster.teamId &&
-            distanceBetween(caster, unit) <= effect.range,
-        )
-        .sort((a, b) => {
-          const da = distanceBetween(caster, a);
-          const db = distanceBetween(caster, b);
-          if (da !== db) return da - db;
-          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-        });
-
+      const targets = collectEnemiesInRange(state, caster, effect.range);
       for (const target of targets) {
-        if (!isUnitAlive(target)) continue;
-        if (effect.damage) {
-          applySkillDamage(state, caster, target, skill.id, 'skill', effect.damage);
-        }
-        if (!isUnitAlive(target)) continue;
-        if (effect.knockback) {
-          performKnockback(state, caster, target, skill.id, effect.knockback.distance);
-        }
-        if (!isUnitAlive(target)) continue;
-        if (effect.hardControl) {
-          applySkillHardControl(state, caster, target, skill.id, effect.hardControl);
-        }
-        if (isUnitAlive(target) && effect.statuses && effect.statuses.length > 0) {
-          applySkillStatuses(state, caster, target, effect.statuses);
-        }
+        applyHitEffects(state, caster, target, skill.id, {
+          damage: effect.damage,
+          knockback: effect.knockback,
+          hardControl: effect.hardControl,
+          statuses: effect.statuses,
+        });
       }
       return;
     }
@@ -1458,6 +1666,12 @@ export function activateSkill(
     case 'shield': {
       const target = resolveAllyTarget(state, caster, effect.target);
       if (!target) return;
+      const sudden = computeSuddenDeath(state.elapsedSec);
+      const shieldAmount = Math.round(
+        Math.max(0, effect.amount) *
+          caster.derived.healShieldMult *
+          sudden.suddenDeathHealMult,
+      );
       applyStatusWithEvent(
         state,
         target,
@@ -1465,7 +1679,7 @@ export function activateSkill(
           kind: 'shield',
           id: 'shield',
           durationMs: effect.durationMs,
-          shieldAmount: effect.amount,
+          shieldAmount,
         },
         caster.id,
         caster.derived.buffDurationMult,
@@ -1495,11 +1709,33 @@ export function activateSkill(
         applySkillStatuses(state, caster, caster, effect.statuses);
         return;
       }
+      if (effect.target === 'lowest-ally') {
+        const ally = resolveAllyTarget(state, caster, 'lowest-ally');
+        if (ally) {
+          applySkillStatuses(state, caster, ally, effect.statuses);
+        }
+        return;
+      }
       const range = effect.range ?? Number.POSITIVE_INFINITY;
       const target = findNearestEnemy(state, caster, range);
       if (target) {
         applySkillStatuses(state, caster, target, effect.statuses);
       }
+      return;
+    }
+
+    case 'dash': {
+      activateDashSkill(state, caster, skill.id, effect);
+      return;
+    }
+
+    case 'cleanse': {
+      activateCleanseSkill(state, caster, effect);
+      return;
+    }
+
+    case 'passive': {
+      // 常驻被动已在初始化入账时应用（applyInitialPassives），主动释放时无额外效果。
       return;
     }
   }
