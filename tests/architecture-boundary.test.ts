@@ -1,0 +1,96 @@
+import { describe, expect, it } from 'vitest';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const HEADLESS_DIRS = ['src/core', 'src/config', 'src/types'];
+const CLIENT_DIR = 'src/client';
+const SOURCE_FILE_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+
+interface BoundaryRule {
+  readonly label: string;
+  readonly matches: (specifier: string) => boolean;
+}
+
+const HEADLESS_FORBIDDEN_IMPORTS: readonly BoundaryRule[] = [
+  { label: 'client/', matches: (s) => s.includes('client/') },
+  { label: 'sim/', matches: (s) => s.includes('sim/') },
+  { label: 'cli/', matches: (s) => s.includes('cli/') },
+  { label: 'react', matches: (s) => /^react(?:-dom)?(?:\/|$)/.test(s) },
+  { label: 'pixi.js', matches: (s) => s === 'pixi.js' || s.startsWith('pixi.js/') },
+  { label: 'howler', matches: (s) => s === 'howler' || s.startsWith('howler/') },
+  { label: 'node:', matches: (s) => s.startsWith('node:') },
+];
+
+const CLIENT_FORBIDDEN_IMPORTS: readonly BoundaryRule[] = [
+  { label: 'sim/', matches: (s) => s.includes('sim/') },
+  { label: 'cli/', matches: (s) => s.includes('cli/') },
+  { label: 'node:', matches: (s) => s.startsWith('node:') },
+];
+
+function collectSourceFiles(dir: string): string[] {
+  const absolute = join(ROOT, dir);
+  const files: string[] = [];
+
+  for (const entry of readdirSync(absolute)) {
+    const entryPath = join(absolute, entry);
+    if (statSync(entryPath).isDirectory()) {
+      files.push(...collectSourceFiles(join(dir, entry)));
+    } else if (SOURCE_FILE_RE.test(entry)) {
+      files.push(entryPath);
+    }
+  }
+
+  return files;
+}
+
+function extractImportSpecifiers(source: string): string[] {
+  const specifiers: string[] = [];
+  const patterns = [
+    /\b(?:import|export)\b[^'"]*?\bfrom\s*['"]([^'"]+)['"]/g,
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /\bimport\s*['"]([^'"]+)['"]/g,
+  ];
+
+  for (const pattern of patterns) {
+    for (const match of source.matchAll(pattern)) {
+      specifiers.push(match[1]);
+    }
+  }
+
+  return specifiers;
+}
+
+function scanImports(
+  dirs: readonly string[],
+  rules: readonly BoundaryRule[],
+): string[] {
+  const violations: string[] = [];
+
+  for (const dir of dirs) {
+    for (const file of collectSourceFiles(dir)) {
+      const source = readFileSync(file, 'utf8');
+      const relPath = relative(ROOT, file).split(sep).join('/');
+
+      for (const specifier of extractImportSpecifiers(source)) {
+        for (const rule of rules) {
+          if (rule.matches(specifier)) {
+            violations.push(`${relPath} imports "${specifier}" (forbidden: ${rule.label})`);
+          }
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
+describe('architecture boundary', () => {
+  it('keeps headless modules free of client, sim, cli, node and browser dependencies', () => {
+    const headlessViolations = scanImports(HEADLESS_DIRS, HEADLESS_FORBIDDEN_IMPORTS);
+    const clientViolations = scanImports([CLIENT_DIR], CLIENT_FORBIDDEN_IMPORTS);
+
+    expect([...headlessViolations, ...clientViolations]).toEqual([]);
+  });
+});

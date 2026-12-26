@@ -7,5 +7,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["src", "tests"]
+  "include": ["src/core", "src/config", "src/types", "src/sim", "src/cli", "tests"]
 }
