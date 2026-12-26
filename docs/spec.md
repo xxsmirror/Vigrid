@@ -37,14 +37,14 @@
      - `effectiveMaxHp = Math.max(1, target.maxHp - target.trauma)`（任何治疗不可超过此上限）。
   7. **事件钩子（标记 `isSecondary` 防死循环）**：
      - 吸血：`Math.round(actualHpLoss * lifestealRate * suddenDeathHealMult)`（受创伤上限约束）
-     - 反伤：`Math.round(postMitDmg * thornsRate)`（二次伤害不再触发反伤/吸血）
+     - 反伤（`isSecondary: true` 的二次伤害）：伤害量 `Math.round(postMitDmg * thornsRate)`，按真实伤害处理不吃防御；先由受击方（攻击者）护盾 1:1 吸收（不消耗破盾倍率），剩余溢出再扣减生命值并按 18% 转化为不可逆创伤；不再触发反伤/吸血/涨怒等任何钩子。
      - 受击涨怒：`Math.min(25, (actualHpLoss / target.maxHp) * 60)`
      - 击杀钩子：若为召唤物，溢出伤害溅射给最近敌方（优先召唤主，范围 150px）并返还击杀技能剩余 CD 的 30%；若为英雄本体，立刻清除名下全部召唤物。
 
 - **空间、动作状态机与防崩铁律**：
   - **动作状态**：`IDLE / MOVE / WINDUP(可被硬控打断) / ACTIVE(判定帧) / RECOVERY(后摇) / STUNNED / DEAD`。
   - **撞墙机制**：击退位移 `actualKb = baseKb / target.mass`；若触碰竞技场边界或石柱，位置钳位至边缘，附加 `8% * target.maxHp` 物理伤害（走 `pDef` 减伤）+ `600ms` 眩晕（受韧性与连控递减）。
-  - **连控保护（DR）**：8 秒滑动窗口内连续硬控时长衰减 `100% -> 50% -> 25%`，第 4 次触发 `4000ms` 霸体免疫。
+  - **连控保护（DR）**：硬控基础时长先受异常抗性折减（`baseDuration * (1 - statusResist)`），再进入 8 秒滑动窗口内的连续硬控时长衰减 `100% -> 50% -> 25%`（对齐 50ms）；第 4 次硬控触发 `4000ms` 霸体免疫并清空当前连控链，霸体结束后重新从 `100%` 计算。
   - **死斗疲劳（25s 起）**：`overtime = max(0, elapsedSec - 25)`；`suddenDeathDmgMult = 1 + overtime * 0.06`；`suddenDeathHealMult = max(0.15, 1 - overtime * 0.05)`。
   - **召唤铁律**：单人上限 `3`（特定被动可至 `4`）；每 500ms 心跳自然掉 `2.5% maxHp`（即 5%/s）；极低质量 `mass = 0.2`（英雄可直接挤开）；索敌权重降低（默认 `0.35x`，仅当无英雄在射程内或被嘲讽时优先打召唤物）。
 
