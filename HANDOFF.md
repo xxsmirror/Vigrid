@@ -1,7 +1,7 @@
 # HANDOFF.md — arena-wind-tunnel
 
 ## 当前阶段
-Phase 1 · **Slice 1 已完成并封版**（下一切片：Slice 2）
+Phase 1 · **Slice 2 已完成并封版**（下一切片：Slice 3）
 
 ## 已完成切片
 
@@ -21,6 +21,22 @@ Phase 1 · **Slice 1 已完成并封版**（下一切片：Slice 2）
   - `npm test`：21 / 21 通过
   - 零 `Math.random()`、零 `Date.now()`、零 `any`
 
-## 下一切片（Slice 2）
-- 目标：2D 空间物理、圆碰撞/软挤开、石柱与撞墙机制、伪 Z 轴（跑通 Golden Case C 空间部分）。
-- 约束：继续遵守单切片推进，严禁提前实现 Slice 3+（动作状态机、心跳、实体、技能池、AI 等）。
+### Slice 2：2D 空间物理、圆碰撞软挤开、石柱与撞墙机制、伪 Z 轴
+- 完成文件：
+  - `src/types/spatial.ts`：`Vec2`、`SpatialEntity`、`PillarConfig`、`ArenaConfig`（含 `pillarsEnabled`）、`WallImpact`、`WallSlamResult`、`KnockbackInput/Result`（含可选 `elapsedSec`）、`ArenaClampResult`、`SeparationResult`、`VerticalStepResult`
+  - `src/config/balance.ts`：`arena` 新增 `pillarsEnabled: true`；新增 `spatial`（`heroRadius=20`、`summonRadius=12`、`knockbackMaxStepPx=10`、`pillarResolveMaxPasses=4`、`gravity=900`、`airbornePassZ=30`）
+  - `src/core/physics.ts`：`resolveSoftSeparation`、`clampToArena`、`applyKnockback`、`stepVerticalPhysics`（另导出 `isAirborne` / `AIRBORNE_PASS_Z`）
+  - `tests/physics.test.ts`：Golden Case C 空间部分、石柱防隧穿与空场开关、质量加权挤开与重合防 NaN、常规钳位不触发撞墙、伪 Z 抛物线/落地归零/越障、无敌免伤免晕不污染连控链、30s 死斗撞墙 ×1.30、零方向与 mass 下限保护
+- 已固化规则（同步写入 `docs/spec.md`）：
+  - 击退：`actualKb = baseKb / max(0.1, mass)`，每步 ≤ 10px 分段步进防石柱隧穿；同一步同时碰边界与石柱时记为石柱；撞墙后立即停止并钳位至合法边缘。
+  - 撞墙伤害：固定物理伤害 `raw = 8% * maxHp`（`isSecondary: true`，不可闪避/暴击/±8% 浮动、不计格挡，走 `pDef` 双曲线减伤，死斗增伤按 `elapsedSec` 透传且默认 0，护盾 1:1 吸收不吃破盾倍率，溢出扣血转 18% 创伤）；撞墙眩晕 600ms 走 `statusResist` 与连控 DR。
+  - 无敌目标撞墙同时免疫伤害与眩晕，直接跳过 `resolveHardCc` 不计入连控 DR 链；非无敌目标即使伤害被护盾全额吸收仍正常触发眩晕。
+  - 软挤开按反质量比推开，坐标完全重合时按 `id` 字典序确定默认方向（无 NaN）；高空（`z >= 30px`）与地面单位不同层不互相挤开，同层仍互相挤开；推开后各自钳位（靠墙接受微量重叠）。
+- 验收记录：
+  - `npx tsc --noEmit`：通过
+  - `npm test`：36 / 36 通过
+  - 零 `Math.random()`、零 `Date.now()`、零 `any`
+
+## 下一切片（Slice 3）
+- 目标：动作状态机（IDLE/MOVE/WINDUP/ACTIVE/RECOVERY/STUNNED/DEAD，前摇可被硬控打断）、韧性与连控递减接入、500ms 心跳与 25s 死斗疲劳。
+- 约束：继续遵守单切片推进，严禁提前实现 Slice 4+（弹道/地面区域/召唤物等战场实体、事件流回放器、技能池、AI 等）。

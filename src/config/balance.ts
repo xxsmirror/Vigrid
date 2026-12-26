@@ -125,8 +125,26 @@ export const BALANCE = {
       { x: 260, y: 250, radius: 30 },
       { x: 540, y: 250, radius: 30 },
     ],
+    /** 石柱开关：false 时为空场（用于测试对比） */
+    pillarsEnabled: true,
     wallDamageMaxHpRatio: 0.08,
     wallStunMs: 600,
+  },
+
+  /** 空间物理与伪 Z 轴（Slice 2 使用） */
+  spatial: {
+    /** 默认英雄碰撞半径（px） */
+    heroRadius: 20,
+    /** 默认召唤物碰撞半径（px） */
+    summonRadius: 12,
+    /** 击退防隧穿分段步长上限（px） */
+    knockbackMaxStepPx: 10,
+    /** 石柱推出与边界复钳的最大迭代次数（防死循环） */
+    pillarResolveMaxPasses: 4,
+    /** 伪 Z 轴重力加速度（px/s^2） */
+    gravity: 900,
+    /** 越障/高空阈值：z >= 该值视为高空，跳过与地面单位的软挤开（px） */
+    airbornePassZ: 30,
   },
 
   /** 召唤物防崩铁律（Slice 4 使用） */
