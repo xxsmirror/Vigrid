@@ -1,0 +1,82 @@
+# docs/spec.md — Arena Wind Tunnel (Phase 1)
+
+## 1. 仿真时钟与战场规格
+- **步长**：`TICK_MS = 50`（20 Hz，`dt = 0.05s`），每场硬上限 `1200 ticks`（60s）。
+- **心跳周期**：`HEARTBEAT_TICKS = 10`（500ms），统一处理自回血、回能、持续伤害（DoT）与召唤物自然掉血。
+- **竞技场**：矩形平面 `800 x 500` px，内置 2 根对称石柱（例如圆心 `(260, 250)` 与 `(540, 250)`，半径 `30px`，可配置开关用于测试空场与障碍场）。
+- **确定性 PRNG**：`mulberry32(seed)`，按固定顺序消费随机数，保证 100% 可复现。
+
+## 2. 基础五维推导公式（默认测试总点数 = 100）
+| 属性 | 衍生指标与公式 | 备注 |
+|---|---|---|
+| **CON 体质** | `maxHp = 500 + CON * 25`<br>`mass = 1 + CON * 0.02`<br>`hpRegenPerSec = CON * 0.4` | `mass` 抵抗击退距离；自回按 500ms 心跳发放 |
+| **STR 力量** | `physAtk = 40 + STR * 3`<br>`shieldBreakMult = 1 + STR * 0.008`<br>`poiseBreak = 10 + STR * 0.5` | `shieldBreakMult` 仅作用于护盾折算，不放大溢出扣血 |
+| **AGI 敏捷** | `atkSpeedMult = 1 + AGI * 0.012`<br>`moveSpeed = 120 + AGI * 2.5`<br>`dodgeRate = clamp(AGI * 0.004, 0, 0.35)`<br>`critRate = clamp(0.05 + AGI * 0.006, 0, 0.75)` | 暴击基础倍率 `1.60`；闪避硬顶 35% 防无敌 |
+| **INT 智力** | `magicAtk = 40 + INT * 3`<br>`haste = INT * 1.2`<br>`aoeScale = 1 + min(INT * 0.003, 0.25)`<br>`projSpeedScale = 1 + min(INT * 0.004, 0.35)` | 急速直接进双曲线 CD 公式 |
+| **SPI 精神** | `energyRegenPerSec = 8 + SPI * 0.4`<br>`healShieldMult = 1 + SPI * 0.015`<br>`statusResist = SPI / (SPI + 100)`<br>`buffDurationMult = 1 + min(SPI * 0.005, 0.40)` | 双曲线异常抗性，永远无法达 100% 免疫 |
+
+## 3. 核心防崩与结算公式
+- **防御双曲线**：`mitigation = 100 / (100 + def)`（物理看 `pDef`，魔法看 `mDef`，真伤为 `1.0`）。
+- **技能急速**：`actualCdMs = roundTo50(baseCdMs / (1 + haste / 100))`；GCD 默认 `400ms`（8 ticks，不受急速过度压垮，下限 `250ms`）。
+- **7 步伤害结算管线**：
+  1. **命中/闪避**：可闪避技能掷 `u1`，`u1 < dodgeRate` 则闪避终止。
+  2. **无敌/格挡**：目标无敌则终止；若处于格挡态或触发格挡，乘 `blockMult = 0.50`。
+  3. **基础伤害 + 浮动 + 单骰表（暴击/擦伤）**：
+     - `raw = baseDmg + scalingStat * ratio`
+     - `variance = 0.92 + u3 * 0.16`（±8%）
+     - 单骰 `u4`：`u4 < critRate` 为暴击（`1.60`）；`critRate <= u4 < critRate + 0.10` 为擦伤（`0.65`）；其余为普通（`1.00`）。
+     - `preMitDmg = raw * variance * hitTypeMult * blockMult * suddenDeathDmgMult`
+  4. **防御减伤**：`postMitDmg = preMitDmg * (100 / (100 + def))`
+  5. **护盾吸收（破盾不放大溢出）**：
+     - `effectiveShieldAbsorb = target.shield / attacker.shieldBreakMult`
+     - 若 `postMitDmg <= effectiveShieldAbsorb`：扣盾 `Math.round(postMitDmg * attacker.shieldBreakMult)`，`hpLoss = 0`。
+     - 否则：护盾清零，`hpLoss = Math.round(postMitDmg - effectiveShieldAbsorb)`。
+  6. **真实扣血与不可逆创伤**：
+     - `actualHpLoss = Math.min(target.hp, hpLoss)`，`target.hp -= actualHpLoss`
+     - `traumaAdd = Math.round(actualHpLoss * 0.18)`，`target.trauma += traumaAdd`
+     - `effectiveMaxHp = Math.max(1, target.maxHp - target.trauma)`（任何治疗不可超过此上限）。
+  7. **事件钩子（标记 `isSecondary` 防死循环）**：
+     - 吸血：`Math.round(actualHpLoss * lifestealRate * suddenDeathHealMult)`（受创伤上限约束）
+     - 反伤：`Math.round(postMitDmg * thornsRate)`（二次伤害不再触发反伤/吸血）
+     - 受击涨怒：`Math.min(25, (actualHpLoss / target.maxHp) * 60)`
+     - 击杀钩子：若为召唤物，溢出伤害溅射给最近敌方（优先召唤主，范围 150px）并返还击杀技能剩余 CD 的 30%；若为英雄本体，立刻清除名下全部召唤物。
+
+- **空间、动作状态机与防崩铁律**：
+  - **动作状态**：`IDLE / MOVE / WINDUP(可被硬控打断) / ACTIVE(判定帧) / RECOVERY(后摇) / STUNNED / DEAD`。
+  - **撞墙机制**：击退位移 `actualKb = baseKb / target.mass`；若触碰竞技场边界或石柱，位置钳位至边缘，附加 `8% * target.maxHp` 物理伤害（走 `pDef` 减伤）+ `600ms` 眩晕（受韧性与连控递减）。
+  - **连控保护（DR）**：8 秒滑动窗口内连续硬控时长衰减 `100% -> 50% -> 25%`，第 4 次触发 `4000ms` 霸体免疫。
+  - **死斗疲劳（25s 起）**：`overtime = max(0, elapsedSec - 25)`；`suddenDeathDmgMult = 1 + overtime * 0.06`；`suddenDeathHealMult = max(0.15, 1 - overtime * 0.05)`。
+  - **召唤铁律**：单人上限 `3`（特定被动可至 `4`）；每 500ms 心跳自然掉 `2.5% maxHp`（即 5%/s）；极低质量 `mass = 0.2`（英雄可直接挤开）；索敌权重降低（默认 `0.35x`，仅当无英雄在射程内或被嘲讽时优先打召唤物）。
+
+## 4. 首批 5 大标准测试职业与 6 技能骨架
+每名英雄拥有固定骨架：**1 普攻 + 1 位移/战术 + 3 核心主动 + 1 质变被动/大招**。每个技能均绑定 AI 意图标签（`intent: BURST | SUSTAIN | CC | GAP_CLOSE | KITE | SHIELD | HEAL | SUMMON | EXECUTE`），供 Utility AI 统一评分。
+
+| 职业原型 | 核心五维偏向 | 战斗定位与测试重点 |
+|---|---|---|
+| **重装/斗士** | 高 CON / STR | 撞墙控制、破盾削韧、残血反杀测试 |
+| **刺客/游侠** | 高 AGI / STR | 闪避暴击、拉扯风筝、打断奶妈前摇测试 |
+| **元素法师** | 高 INT / SPI | 急速循环、弹道/地面区域 AoE、清召唤溢出测试 |
+| **神官/辅助** | 高 SPI / CON | 短时厚盾、净化、可打断大奶、验证创伤与 25s 死斗防拖平 |
+| **死灵/召唤师** | 高 INT / SPI | 召唤人口/掉血/挤开/本体阵亡全消与溅射平衡验证 |
+
+## 5. Utility AI（3 轴性格 + 怪癖）
+- **轴 1 风险偏好**：`BERSERKER`（低血越敢贴脸换血）/ `CAUTIOUS`（低血拉扯保命）/ `STEADY`（均衡）。
+- **轴 2 团队视角**：`PROTECTOR`（优先护/奶队友或打贴脸刺客）/ `FINISHER`（独狼收割残血）/ `GIANT_SLAYER`（锁敌方最高威胁/最高血量核心）。*(Phase 1 1v1 时主要影响对召唤物 vs 本体、残血斩杀权重；天然兼容未来多打多)*
+- **轴 3 出手习惯**：`BURST_DUMP`（CD 一好倾泻连招）/ `REACTIVE`（留打断/盾反制敌方前摇）。
+- **怪癖（Quirk）**：轻量级修正器（例如「撞墙狂魔」提高击退向墙角走位权重、「嗜血」残血提升激进系数），每名测试角色随机附带 0～1 个。
+
+## 6. 风洞 4 份体检报表（验收标准）
+运行 `1,000` 场随机/轮转对局后，输出 JSON 与精简 Markdown 体检报告：
+1. **5x5 职业胜率矩阵**：各职业对阵其余 4 职业胜率（健康区间：单职业总胜率 `44% ~ 56%`，无极端 >70% 绝对天克）。
+2. **对局时长分布**：均值、P50、P90、触发死斗比例、硬超时比例（目标核心区间：**18s ~ 35s**，硬超时率 < 1%）。
+3. **盲盒爆冷率**：定义战力/预设胜率低估方（或同模板随机不同 6 技能/性格组）的翻盘率（目标：**15% ~ 25%**，既有操作构筑深度又不纯靠骰子）。
+4. **超模/废品技能与性格雷达**：统计各技能与性格轴组合的「登场胜率、场均有效伤害/护盾/治疗、命中打断率」，自动标红偏离均值 ±12% 的异常项。
+
+## 7. Slice 切片开发路线（Phase 1）
+- **Slice 1：骨架、PRNG、五维推导与伤害/治疗结算管线**（跑通 Golden Case A & B）
+- **Slice 2：2D 空间物理、圆碰撞/软挤开、石柱与撞墙机制、伪 Z 轴**（跑通 Golden Case C 空间部分）
+- **Slice 3：动作状态机（前摇/判定/后摇/打断）、韧性与连控递减、500ms 心跳与死斗疲劳**
+- **Slice 4：战场实体（弹道、地面区域、召唤物防崩铁律、拾取物）与事件流回放器**（跑通 Golden Case C 全部）
+- **Slice 5：5 大标准职业 × 结构化随机 6 技能池（每职业 8～10 技能供抽取，约 45 技能）**
+- **Slice 6：Utility AI（3 轴性格 + 怪癖 + 技能意图评分）与 1v1 完整可运行对局**
+- **Slice 7：千场数值风洞调度器 + 4 份体检报表 CLI + 首次调参验证与收尾打标**
