@@ -7,7 +7,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "sim": "tsx src/sim/run.ts"
+    "sim": "tsx src/cli/wind-tunnel.ts",
+    "replay": "tsx src/cli/wind-tunnel.ts --replay"
   },
   "keywords": [],
   "author": "",

@@ -1,7 +1,7 @@
 # HANDOFF.md — arena-wind-tunnel
 
 ## 当前阶段
-Phase 1 · **Slice 6 已完成并封版**（下一切片：Slice 7）
+Phase 1 · **Slice 7A 已完成并封版**（下一切片：Slice 7B 调参）
 
 ## 已完成切片
 
@@ -114,9 +114,33 @@ Phase 1 · **Slice 6 已完成并封版**（下一切片：Slice 7）
   - `npm test`：92 / 92 通过（既有 79 + Slice 6 共 13）
   - 零 `Math.random()`、零 `Date.now()`、零 `any`
 
-## 下一切片（Slice 7）待办
-- 目标：千场数值风洞调度器 + 4 份体检报表 CLI（5x5 职业胜率矩阵、对局时长分布、盲盒爆冷率、超模/废品技能与性格雷达），并产出首份千场基线报告。
-- 约束：单切片推进；风洞调度与报表只做统计与输出，不得改动战斗核心公式；死灵召唤物普攻补齐涉及 `entities.ts` 平衡改动，需先跑完首份千场基线留档。
-- 已知发现（Slice 6 遗留，需在 Slice 7 首份千场基线报告后作为**第一轮调参修复项**处理）：
-  - **死灵召唤物当前 `skills: []` 无普攻**：引擎 `buildSummonUnit` 固定生成空技能与 0 能量，真实骷髅仅能追击移动而无法造成伤害；需补齐召唤物普攻，并同步平衡 5 职业数值（50 场基线中 `WARRIOR` 18/20、`PRIEST` 14/20 明显偏强，`MAGE` / `NECROMANCER` 各 5/20 偏弱，`PRIEST` 对局均拖至 733.8 ticks）。
+### Slice 7A：千场数值风洞调度器 + 4 份体检报表聚合器 + CLI + 调参前基线
+- 完成文件：
+  - `src/types/sim.ts`：`WindTunnelConfig` / `ResolvedWindTunnelConfig`、`MatchParticipantRecord` / `MatchRecord`、`ArchetypeMatrixReport`、`DurationReport`、`UpsetReport`、`SkillRadarReport`、`PersonalityRadarReport`、`WindTunnelReport` 等结构化类型
+  - `src/sim/runner.ts`：确定性批量调度器 `runWindTunnel(config)`（纯内存无 I/O）；默认 `matches = 1000`、`baseSeed = 20260101`；`buildArchetypePairings()` 5x5 有序轮转（1000 场 = 每种对阵各 40 场，镜像 200 / 非镜像 800）；`mixSeed(base, salt)` 确定性子种子；每场 `generateHeroBuild(..., { personality: true })` 生成双方 6 技能与性格，站位左右对称 x=140/660、纵道 y=150/250 交替；强制 `recordEvents: false`；配置消毒（场次钳位 [1, 10000]、种子转 uint32）
+  - `src/sim/report.ts`：纯函数 `buildWindTunnelReport(records, config?)` 与 `formatReportMarkdown(report)`；`REPORT_TARGETS` 集中存放目标阈值（健康区间 44%~56%、极端克制 >70%/<30%、时长 [18s, 35s]、硬超时 <1%、爆冷率 [15%, 25%]、强弱分明差 ≥10%、雷达样本 ≥20 且偏离 >±12%）
+  - `src/cli/wind-tunnel.ts`：批量入口（`--matches/--seed/--out/--json/--pillars/--variance/--no-out/--no-json`）与单场回放（`--replay --seed --a --b`）；用 `process.hrtime.bigint()` 计时（无 `Date.now()`）；文件首行加 `/// <reference types="node" />`（`tsconfig.json` 未配置 node types 且不在本切片文件边界内）
+  - `tests/sim.test.ts`：50 场两次确定性报告全等、25 配对均衡与站道交替、双方构筑合法、4 份报表字段完整与零 NaN/Infinity、Markdown 冒烟、空记录鲁棒、合成记录阈值（极端克制 / 健康区间 / 时长判定 / 爆冷率 / OP/UP 与 12% 严格边界）共 14 项
+  - `package.json`：`sim` → `tsx src/cli/wind-tunnel.ts`，新增 `replay`
+  - `.gitignore`：追加 `reports/`（基线报告与大 JSON 不入库）
+- 已固化口径（同步从类型注释与 Markdown 口径说明可查）：
+  - 矩阵单元 `cell[a][b]` 统计 a 对 b 的全部遭遇战（双站序合并，非镜像 1 场 = 1 次登场，镜像 1 场 = 2 次登场）；镜像格恒约 50%；对阵胜率互逆和为 1。
+  - 死斗阈值 `elapsedMs > 25000`（引用 `BALANCE.suddenDeath.startSec`），硬超时 `outcome === 'TIMEOUT'`（60s）；P50/P90 用最近秩法；均值目标 [18s, 35s] 含端点，硬超时率 <1% 严格小于。
+  - 爆冷率仅在非镜像中统计：先验劣势方 = 对阵综合胜率较低（< 50%）一方，其获胜即爆冷；`|wrA - wrB| >= 10%` 计入强弱分明口径。
+  - 雷达场均伤害/治疗/护盾因强制 `recordEvents: false` 且禁改 core，取携带该技能/性格的英雄 `BattleStats.perUnit` 均值（不含召唤物）；样本 < 20 或 0 登场不标红、`deviation = 0`。
+- 1,000 场调参前原始基线（`baseSeed = 20260101`，石柱开、五维波动关，单次耗时 4,163.7 ms ≈ 4.16s，产物 `reports/baseline.md` / `reports/baseline.json`）：
+  - 5x5 职业总胜率：**WARRIOR 89.3%（+314） / PRIEST 60.0%（+80） / MAGE 41.3%（-70） / ASSASSIN 29.8%（-162） / NECROMANCER 29.8%（-162）**；5 职业全部超出 [44%, 56%] 健康区间；16 组极端克制格（WARRIOR 对非刺客 3 职业 97.5%~100%，PRIEST 对 ASSASSIN 100%/对 MAGE 85%，MAGE 对 ASSASSIN 81.3%，ASSASSIN 对 NECROMANCER 78.8%）。
+  - 对局时长：均值 **21.8s**（达标 [18s, 35s]）、P50 16.5s、P90 40.0s、最短 5.0s、最长 58.8s；死斗（>25s）38.0%（380 场），硬超时 0 场（0.0%）→ 判定 **PASS**（P90 偏长与 38% 死斗率是被大量短局拉低均值的长尾形态）。
+  - 盲盒爆冷率：全量非镜像 **13.6%（109/800）**，强弱分明口径同样 13.6%（109/800，800 场非镜像对局胜率差均 ≥10%）→ 判定 **FAIL**（距 15% 下界差 1.4pp）。
+  - 雷达：OP 13 项（9 个 WARRIOR 技能 + 4 个 PRIEST 技能），UP 20 项（9 ASSASSIN + 9 NECROMANCER + 2 MAGE）；3 轴性格 + 怪癖均无标红（胜率 46.9%~52.7%）。注意技能胜率继承了所属职业整体胜率，调参时需结合职业内相对差异解读。
+- 验收记录：
+  - `npx tsc --noEmit`：通过
+  - `npm test`：106 / 106 通过（既有 92 + Slice 7A 共 14）
+  - 零 `Math.random()`、零 `Date.now()`、零 `any`；`src/sim/` 零 node 导入 / 零 I/O
+
+## 下一切片（Slice 7B）待办
+- 目标：基于 7A 调参前基线进行第一轮数值调参（平衡 5 职业总胜率回归 [44%, 56%]、消除极端克制、拉回爆冷率至 [15%, 25%] 并压缩 P90/死斗率长尾）；调参后重跑千场风洞对比基线。
+- 首要修复项（Slice 6 遗留，已在 7A 基线中体现）：
+  - **死灵召唤物当前 `skills: []` 无普攻**：引擎 `buildSummonUnit` 固定生成空技能与 0 能量，真实骷髅仅能追击移动而无法造成伤害；需补齐召唤物普攻并同步调平各职业数值。
+  - WARRIOR 89.3% 与 ASSASSIN/NECROMANCER 29.8% 失衡极大（面板/技能倍率/护盾/治疗优先手）；PRIEST 60.0% 偏高且 4 个技能被标 OP；ASSASSIN 对 PRIEST 0% 需重点修复。
 
