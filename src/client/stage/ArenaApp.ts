@@ -5,6 +5,8 @@ import type {
   InterpolatedFrame,
   InterpolatedUnit,
 } from '../playback/interpolator';
+import type { HitFeelDirector } from './vfx/hitFeelDirector';
+import { VfxLayer } from './vfx/VfxLayer';
 
 const BACKGROUND_COLOR = 0x09090b;
 const FLOOR_COLOR = 0x111116;
@@ -37,6 +39,8 @@ const FALLBACK_TEAM_COLORS: readonly number[] = [
 export interface ArenaAppOptions {
   readonly container: HTMLElement;
   readonly arena: ArenaConfig;
+  /** 打击感总导演：提供震屏偏移、受击闪白强度与舞台特效状态。 */
+  readonly vfx: HitFeelDirector;
   /**
    * 每个渲染帧调用：入参为受钳位的真实帧间隔（ms）。
    * 调用方通常在这里推进 BattlePlayer 并返回当前插值帧。
@@ -47,6 +51,8 @@ export interface ArenaAppOptions {
 interface UnitView {
   readonly root: Container;
   readonly body: Graphics;
+  /** 受击闪白白色覆盖层（预创建，仅改 alpha/visible）。 */
+  readonly flash: Graphics;
   readonly hpBar: Graphics;
   readonly radius: number;
   readonly barWidth: number;
@@ -99,12 +105,20 @@ function createUnitView(unit: InterpolatedUnit): UnitView {
     .stroke({ width: 3, color: 0xffffff, alpha: 0.85 });
   root.addChild(body);
 
+  // 受击闪白：预建白色覆盖层，逐帧只改 alpha/visible，避免每帧新建滤镜或对象。
+  const flash = new Graphics();
+  flash.circle(0, 0, radius + 3).fill({ color: 0xffffff, alpha: 1 });
+  flash.visible = false;
+  flash.alpha = 0;
+  root.addChild(flash);
+
   const hpBar = new Graphics();
   root.addChild(hpBar);
 
   return {
     root,
     body,
+    flash,
     hpBar,
     radius,
     barWidth: isSummon ? 20 : 34,
@@ -142,12 +156,26 @@ function drawHpBar(view: UnitView, hp: number, maxHp: number, shield: number): v
   }
 }
 
-function syncUnitView(view: UnitView, unit: InterpolatedUnit): void {
+function syncUnitView(
+  view: UnitView,
+  unit: InterpolatedUnit,
+  flashStrength: number,
+): void {
   const dead = unit.actionState === 'dead' || unit.hp <= 0;
   view.root.position.set(unit.x, unit.y - unit.z);
   view.body.rotation = unit.facing;
   view.root.alpha = dead ? DEAD_ALPHA : 1;
   view.hpBar.visible = !dead;
+
+  if (dead || !(flashStrength > 0.001)) {
+    if (view.flash.visible) {
+      view.flash.visible = false;
+      view.flash.alpha = 0;
+    }
+  } else {
+    view.flash.visible = true;
+    view.flash.alpha = Math.min(1, flashStrength);
+  }
   if (dead) return;
 
   if (
@@ -186,7 +214,11 @@ export class ArenaApp {
   private world: Container | null = null;
   private unitLayer: Container | null = null;
   private projectileLayer: Container | null = null;
+  private vfxLayer: VfxLayer | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private worldBaseX = 0;
+  private worldBaseY = 0;
+  private worldScale = 1;
 
   private readonly unitViews = new Map<string, UnitView>();
   private readonly projectileViews = new Map<string, Graphics>();
@@ -236,14 +268,22 @@ export class ArenaApp {
     const groundLayer = new Container();
     const projectileLayer = new Container();
     const unitLayer = new Container();
+    const vfxLayer = new VfxLayer();
     this.drawArena(groundLayer);
-    world.addChild(groundLayer, projectileLayer, unitLayer);
+    // 世界分层：地面/石柱 → 弹道 → 角色 → 特效与飘字（世界坐标，随缩放）。
+    world.addChild(
+      groundLayer,
+      projectileLayer,
+      unitLayer,
+      vfxLayer.container,
+    );
     app.stage.addChild(world);
 
     this.app = app;
     this.world = world;
     this.unitLayer = unitLayer;
     this.projectileLayer = projectileLayer;
+    this.vfxLayer = vfxLayer;
     this.fitWorld();
 
     if (typeof ResizeObserver !== 'undefined') {
@@ -270,6 +310,15 @@ export class ArenaApp {
     this.teamByUnitId.clear();
     this.liveIds.clear();
 
+    const vfxLayer = this.vfxLayer;
+    this.vfxLayer = null;
+    if (vfxLayer) {
+      if (this.world && vfxLayer.container.parent === this.world) {
+        this.world.removeChild(vfxLayer.container);
+      }
+      vfxLayer.destroy();
+    }
+
     const app = this.app;
     this.app = null;
     this.world = null;
@@ -295,6 +344,8 @@ export class ArenaApp {
     // 即使暂停也采样当前帧，保证拖拽进度条/重播后画面立即刷新。
     const frame = this.options.sample(deltaMs);
     if (frame) this.renderFrame(frame);
+    this.vfxLayer?.render(this.options.vfx);
+    this.applyShake();
   };
 
   private handleResize = (): void => {
@@ -329,10 +380,21 @@ export class ArenaApp {
     const availWidth = Math.max(1, screenWidth - STAGE_PADDING * 2);
     const availHeight = Math.max(1, screenHeight - STAGE_PADDING * 2);
     const scale = Math.min(availWidth / arena.width, availHeight / arena.height);
+    this.worldScale = scale;
+    this.worldBaseX = (screenWidth - arena.width * scale) / 2;
+    this.worldBaseY = (screenHeight - arena.height * scale) / 2;
     world.scale.set(scale);
+    this.applyShake();
+  }
+
+  /** 将方向性震屏偏移叠加到世界容器基准位置上（不改变舞台缩放）。 */
+  private applyShake(): void {
+    const world = this.world;
+    if (!world) return;
+    const offset = this.options.vfx.getShakeOffset();
     world.position.set(
-      (screenWidth - arena.width * scale) / 2,
-      (screenHeight - arena.height * scale) / 2,
+      this.worldBaseX + offset.x * this.worldScale,
+      this.worldBaseY + offset.y * this.worldScale,
     );
   }
 
@@ -392,7 +454,7 @@ export class ArenaApp {
         this.unitViews.set(unit.id, view);
         unitLayer.addChild(view.root);
       }
-      syncUnitView(view, unit);
+      syncUnitView(view, unit, this.options.vfx.getFlashStrength(unit.id));
     }
     for (const [id, view] of this.unitViews) {
       if (live.has(id)) continue;

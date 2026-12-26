@@ -13,6 +13,7 @@ import {
   type PlaybackSpeed,
 } from './playback/BattlePlayer';
 import { ArenaApp } from './stage/ArenaApp';
+import { HitFeelDirector } from './stage/vfx/hitFeelDirector';
 import { PlaybackControls } from './ui/PlaybackControls';
 
 const DEFAULT_SEED = 20260101;
@@ -133,12 +134,28 @@ export function App() {
     const host = hostRef.current;
     if (!host) return undefined;
 
+    const vfx = new HitFeelDirector({
+      arena: BALANCE.arena,
+      frames: result.frames,
+      seed: replay.seed,
+      onHitstopRequest: (durationMs) => player.requestHitstop(durationMs),
+    });
+    // 事件流驱动特效；seek / replay 静默重置，立刻清空残余顿帧外的全部视觉状态。
+    const unsubscribeEvent = player.onEvent((event) => vfx.handleEvent(event));
+    const unsubscribeReset = player.onReset(() => vfx.reset());
+
     const arena = new ArenaApp({
       container: host,
       arena: BALANCE.arena,
+      vfx,
       sample: (deltaMs) => {
+        // 双时钟：特效先按真实帧间隔推进（顿帧冻结视觉时钟时仍持续播放），
+        // 再推进视觉时钟并采样插值帧；暂停时视觉与特效一同冻结。
+        if (player.isPlaying() || player.isFinished()) vfx.update(deltaMs);
         player.advance(deltaMs);
-        return player.sample();
+        const frame = player.sample();
+        vfx.setFrame(frame);
+        return frame;
       },
     });
 
@@ -147,9 +164,11 @@ export function App() {
     });
 
     return () => {
+      unsubscribeEvent();
+      unsubscribeReset();
       arena.destroy();
     };
-  }, [player]);
+  }, [player, result.frames, replay.seed]);
 
   const handleTogglePlay = useCallback(() => player.toggle(), [player]);
   const handleRestart = useCallback(() => player.restart(), [player]);
