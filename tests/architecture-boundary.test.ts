@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const HEADLESS_DIRS = ['src/core', 'src/config', 'src/types'];
 const CLIENT_DIR = 'src/client';
+const PLAYBACK_DIR = 'src/client/playback';
 const SOURCE_FILE_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 
 interface BoundaryRule {
@@ -27,6 +28,13 @@ const CLIENT_FORBIDDEN_IMPORTS: readonly BoundaryRule[] = [
   { label: 'sim/', matches: (s) => s.includes('sim/') },
   { label: 'cli/', matches: (s) => s.includes('cli/') },
   { label: 'node:', matches: (s) => s.startsWith('node:') },
+];
+
+/** 播放驱动层必须保持纯 TS：严禁依赖 UI/渲染库，便于单测直接驱动。 */
+const PLAYBACK_FORBIDDEN_IMPORTS: readonly BoundaryRule[] = [
+  { label: 'react', matches: (s) => /^react(?:-dom)?(?:\/|$)/.test(s) },
+  { label: 'pixi.js', matches: (s) => s === 'pixi.js' || s.startsWith('pixi.js/') },
+  { label: 'howler', matches: (s) => s === 'howler' || s.startsWith('howler/') },
 ];
 
 function collectSourceFiles(dir: string): string[] {
@@ -92,5 +100,14 @@ describe('architecture boundary', () => {
     const clientViolations = scanImports([CLIENT_DIR], CLIENT_FORBIDDEN_IMPORTS);
 
     expect([...headlessViolations, ...clientViolations]).toEqual([]);
+  });
+
+  it('keeps playback driver free of React, PixiJS and audio libraries', () => {
+    const playbackViolations = scanImports(
+      [PLAYBACK_DIR],
+      PLAYBACK_FORBIDDEN_IMPORTS,
+    );
+
+    expect(playbackViolations).toEqual([]);
   });
 });

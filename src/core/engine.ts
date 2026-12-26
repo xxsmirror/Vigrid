@@ -1,3 +1,4 @@
+import { ARCHETYPE_IDS } from '../config/archetypes';
 import { BALANCE } from '../config/balance';
 import { startCast, stepActionState } from './action';
 import {
@@ -29,7 +30,7 @@ import {
   INITIAL_DR_STATE,
 } from './stats';
 import { stepHeartbeat, tickStatuses } from './status';
-import type { StatusKind } from '../types/action';
+import type { ActionState, StatusKind } from '../types/action';
 import type { DamageResult } from '../types/combat';
 import type {
   BattlePickupSetup,
@@ -37,16 +38,23 @@ import type {
   BattleUnitSetup,
   DecisionProvider,
   Pickup,
+  SkillDef,
   UnitCommand,
 } from '../types/entities';
 import type {
   BattleOutcome,
-  BattleResult,
   BattleStats,
   BattleTeamSummary,
   BattleUnitSnapshot,
   BattleUnitStatSummary,
 } from '../types/events';
+import type {
+  BattleFrameSnapshot,
+  BattleReplayResult,
+  ProjectileSnapshot,
+  SnapshotActionState,
+  UnitSnapshot,
+} from '../types/snapshot';
 import type { ArenaConfig } from '../types/spatial';
 
 /** 固定步长（ms / 20Hz）。 */
@@ -66,11 +74,219 @@ export interface BattleConfig {
   decisionProvider?: DecisionProvider;
   /** 是否录制事件流（默认 false，千场风洞省内存）。 */
   recordEvents?: boolean;
+  /** 是否录制 20Hz 渲染快照（默认 false，关闭时零额外分配）。 */
+  recordSnapshots?: boolean;
 }
+
+/** recordSnapshots 关闭时共享的冻结空帧数组（零逐场分配）。 */
+const EMPTY_FRAMES: readonly BattleFrameSnapshot[] = Object.freeze([]);
 
 interface BattleEndDecision {
   outcome: BattleOutcome;
   winnerTeamId: string | null;
+}
+
+interface UnitSnapshotTrack {
+  prevX: number;
+  prevY: number;
+  facing: number;
+}
+
+interface SnapshotRecorder {
+  readonly frames: BattleFrameSnapshot[];
+  readonly archetypeByUnitId: Map<string, string>;
+  readonly tracks: Map<string, UnitSnapshotTrack>;
+  readonly teleportedIds: Set<string>;
+}
+
+type SkillDefWithArchetype = SkillDef & { readonly archetype?: string };
+
+function clamp01(value: number): number {
+  if (!(value > 0)) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
+function normalizeZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
+/** 归一到 (-π, π]，避免渲染朝向在 ±π 处来回抖动。 */
+function normalizeFacing(angle: number): number {
+  const tau = Math.PI * 2;
+  let normalized = angle % tau;
+  if (normalized <= -Math.PI) normalized += tau;
+  else if (normalized > Math.PI) normalized -= tau;
+  return normalized === 0 ? 0 : normalized;
+}
+
+/** 从构筑技能的可选 archetype 元数据或单位 id 前缀推导职业 id。 */
+function resolveSetupArchetypeId(setup: BattleUnitSetup): string {
+  for (const skill of setup.skills) {
+    const archetype = (skill as SkillDefWithArchetype).archetype;
+    if (typeof archetype === 'string' && archetype.length > 0) return archetype;
+  }
+  const prefix = (setup.id.split('-')[0] ?? '').toUpperCase();
+  if (ARCHETYPE_IDS.some((id) => id === prefix)) return prefix;
+  return 'UNKNOWN';
+}
+
+function resolveUnitArchetypeId(
+  unit: BattleUnit,
+  recorder: SnapshotRecorder,
+): string {
+  if (unit.isSummon) return 'SUMMON';
+  return recorder.archetypeByUnitId.get(unit.id) ?? 'UNKNOWN';
+}
+
+function toSnapshotActionState(state: ActionState): SnapshotActionState {
+  switch (state) {
+    case 'IDLE':
+      return 'idle';
+    case 'MOVE':
+      return 'move';
+    case 'WINDUP':
+      return 'windup';
+    case 'ACTIVE':
+      return 'active';
+    case 'RECOVERY':
+      return 'recover';
+    case 'STUNNED':
+      return 'stunned';
+    case 'DEAD':
+      return 'dead';
+    default:
+      return 'idle';
+  }
+}
+
+function computeActionProgressSnapshot(
+  unit: BattleUnit,
+  snapshotState: SnapshotActionState,
+): number {
+  const cast = unit.currentCast;
+  if (!cast) return 0;
+  if (snapshotState === 'windup') {
+    const skill = unit.skills.find((entry) => entry.id === cast.skillId);
+    const total = skill ? skill.windupMs : 0;
+    if (total <= 0) return 0;
+    return clamp01((total - cast.windupRemainingMs) / total);
+  }
+  if (snapshotState === 'active') return 1;
+  if (snapshotState === 'recover') {
+    const skill = unit.skills.find((entry) => entry.id === cast.skillId);
+    const total = skill ? skill.recoveryMs : 0;
+    if (total <= 0) return 0;
+    return clamp01(cast.recoveryRemainingMs / total);
+  }
+  return 0;
+}
+
+/** 录制单个单位本帧末快照（仅 recordSnapshots=true 时调用）。 */
+function recordUnitSnapshot(
+  unit: BattleUnit,
+  recorder: SnapshotRecorder,
+): UnitSnapshot {
+  const snapshotState = toSnapshotActionState(unit.actionState);
+  const track = recorder.tracks.get(unit.id);
+  let dx = 0;
+  let dy = 0;
+  let facing = 0;
+
+  if (track) {
+    dx = unit.x - track.prevX;
+    dy = unit.y - track.prevY;
+    facing = track.facing;
+  }
+
+  const teleported = recorder.teleportedIds.has(unit.id);
+  const dispLen = Math.hypot(dx, dy);
+  const moveLen = Math.hypot(unit.moveDir.x, unit.moveDir.y);
+  if (dispLen > 0) {
+    facing = Math.atan2(dy, dx);
+  } else if (moveLen > 0) {
+    facing = Math.atan2(unit.moveDir.y, unit.moveDir.x);
+  }
+  facing = normalizeFacing(facing);
+
+  const dtSec = BALANCE.time.dtSec;
+  const vx = teleported || dtSec <= 0 ? 0 : normalizeZero(dx / dtSec);
+  const vy = teleported || dtSec <= 0 ? 0 : normalizeZero(dy / dtSec);
+
+  if (track) {
+    track.prevX = unit.x;
+    track.prevY = unit.y;
+    track.facing = facing;
+  } else {
+    recorder.tracks.set(unit.id, { prevX: unit.x, prevY: unit.y, facing });
+  }
+
+  const casting =
+    snapshotState === 'windup' ||
+    snapshotState === 'active' ||
+    snapshotState === 'recover';
+  const actionId = casting && unit.currentCast ? unit.currentCast.skillId : null;
+  const actionProgress = casting
+    ? computeActionProgressSnapshot(unit, snapshotState)
+    : 0;
+
+  return {
+    id: unit.id,
+    teamId: unit.teamId,
+    archetypeId: resolveUnitArchetypeId(unit, recorder),
+    x: normalizeZero(unit.x),
+    y: normalizeZero(unit.y),
+    vx,
+    vy,
+    facing,
+    z: normalizeZero(unit.z),
+    hp: unit.hp,
+    maxHp: unit.maxHp,
+    shield: unit.shield,
+    trauma: unit.trauma,
+    energy: unit.energy,
+    maxEnergy: unit.maxEnergy,
+    actionState: snapshotState,
+    actionId,
+    actionProgress,
+    teleported,
+    statusIds: unit.statuses.map((status) => status.id),
+  };
+}
+
+/** 录制单个逻辑帧末整场快照并清空本帧瞬移标记。 */
+function recordFrameSnapshot(
+  recorder: SnapshotRecorder,
+  state: BattleState,
+): void {
+  const units: UnitSnapshot[] = [];
+  for (const unit of state.units) {
+    // 已被驱逐/随本体离场的召唤物不再参与渲染，直接跳过。
+    if (unit.despawned) continue;
+    units.push(recordUnitSnapshot(unit, recorder));
+  }
+
+  const projectiles: ProjectileSnapshot[] = [];
+  for (const projectile of state.projectiles) {
+    projectiles.push({
+      id: projectile.id,
+      ownerId: projectile.ownerId,
+      kind: projectile.skillId,
+      x: normalizeZero(projectile.x),
+      y: normalizeZero(projectile.y),
+      vx: normalizeZero(projectile.dir.x * projectile.speed),
+      vy: normalizeZero(projectile.dir.y * projectile.speed),
+      radius: projectile.radius,
+    });
+  }
+
+  recorder.frames.push({
+    tick: state.tick,
+    timeMs: state.timeMs,
+    units,
+    projectiles,
+  });
+  recorder.teleportedIds.clear();
 }
 
 /** 复制竞技场配置，避免仿真过程污染调用方传入对象。 */
@@ -191,6 +407,7 @@ function attemptCast(
   unit: BattleUnit,
   skillId: string,
   justStartedCast: Set<string>,
+  teleportedIds: Set<string> | null,
 ): void {
   const skill = unit.skills.find((entry) => entry.id === skillId);
   if (!skill) return;
@@ -229,6 +446,9 @@ function attemptCast(
       casterId: unit.id,
       skillId: skill.id,
     });
+    if (teleportedIds && skill.effect.kind === 'dash') {
+      teleportedIds.add(unit.id);
+    }
     activateSkill(state, unit, skill);
   }
 }
@@ -238,6 +458,7 @@ function applyCommands(
   state: BattleState,
   commands: readonly UnitCommand[],
   justStartedCast: Set<string>,
+  teleportedIds: Set<string> | null,
 ): void {
   for (const command of commands) {
     const unit = findUnit(state, command.unitId);
@@ -250,7 +471,7 @@ function applyCommands(
     }
 
     if (command.castSkillId !== undefined) {
-      attemptCast(state, unit, command.castSkillId, justStartedCast);
+      attemptCast(state, unit, command.castSkillId, justStartedCast, teleportedIds);
     }
   }
 }
@@ -585,9 +806,20 @@ function finishBattle(
  * → 移动/伪Z轴/软挤开/钳位 → stepProjectiles/stepGroundZones/stepPickups
  * → 500ms 心跳(英雄+召唤物衰减) → 死亡清算(含本体亡清召唤)与胜负判定。
  */
-export function runBattle(config: BattleConfig): BattleResult {
+export function runBattle(config: BattleConfig): BattleReplayResult {
   const arena = cloneArena(config.arena);
   const recordEvents = config.recordEvents === true;
+  const recorder: SnapshotRecorder | null =
+    config.recordSnapshots === true
+      ? {
+          frames: [],
+          archetypeByUnitId: new Map(
+            config.units.map((setup) => [setup.id, resolveSetupArchetypeId(setup)]),
+          ),
+          tracks: new Map(),
+          teleportedIds: new Set(),
+        }
+      : null;
   const state: BattleState = {
     tick: 0,
     timeMs: 0,
@@ -643,10 +875,11 @@ export function runBattle(config: BattleConfig): BattleResult {
 
     // 1. 决策钩子
     const justStartedCast = new Set<string>();
+    const teleportedIds = recorder ? recorder.teleportedIds : null;
     if (config.decisionProvider) {
       const context = buildDecisionContext(state);
       const commands = config.decisionProvider.decide(context);
-      applyCommands(state, commands, justStartedCast);
+      applyCommands(state, commands, justStartedCast, teleportedIds);
     }
 
     // 2. tickStatuses（记录到期事件）
@@ -686,6 +919,9 @@ export function runBattle(config: BattleConfig): BattleResult {
           skillId: step.activatedSkillId,
         });
         if (skill && isUnitAlive(unit)) {
+          if (teleportedIds && skill.effect.kind === 'dash') {
+            teleportedIds.add(unit.id);
+          }
           activateSkill(state, unit, skill);
         }
       }
@@ -707,6 +943,10 @@ export function runBattle(config: BattleConfig): BattleResult {
 
     // 7. 死亡清算（含本体亡清召唤）与胜负判定
     settleUnitDeaths(state);
+
+    if (recorder) {
+      recordFrameSnapshot(recorder, state);
+    }
 
     const ended = checkBattleEnd(state);
     if (ended) {
@@ -735,5 +975,6 @@ export function runBattle(config: BattleConfig): BattleResult {
     stats: buildStats(state),
     finalUnits: state.units.map(buildUnitSnapshot),
     events: state.events ?? [],
+    frames: recorder ? recorder.frames : EMPTY_FRAMES,
   };
 }
