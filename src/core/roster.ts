@@ -1,12 +1,22 @@
 import { ARCHETYPES } from '../config/archetypes';
 import { BALANCE } from '../config/balance';
 import { SKILLS_BY_ARCHETYPE } from '../config/skills';
+import {
+  CAST_STYLES,
+  QUIRK_IDS,
+  RISK_APPETITES,
+  TEAM_FOCUSES,
+} from '../types/ai';
+import type {
+  HeroBuildPersonalityOptions,
+  HeroBuildWithPersonality,
+  PersonalityProfile,
+  BattleUnitSetupWithPersonality,
+} from '../types/ai';
 import type { FiveStats, Prng } from '../types/combat';
-import type { BattleUnitSetup } from '../types/entities';
 import type {
   ArchetypeConfig,
   ArchetypeId,
-  HeroBuild,
   HeroBuildOptions,
   PoolSkillDef,
   SkillSlot,
@@ -105,17 +115,38 @@ function applyZeroSumVariance(prng: Prng, base: FiveStats): FiveStats {
 }
 
 /**
- * 确定性英雄构筑生成器（Slice 5）。
+ * 确定性性格与怪癖生成器（Slice 6）。
+ * - 通过注入 Prng 依次抽 3 轴（风险偏好 / 团队视角 / 出手习惯）；
+ * - 再从「怪癖池长度 + 1」中抽 1 次，抽中末位表示无怪癖（0～1 个怪癖）；
+ * - 共消费 4 次随机数，同 seed 输出稳定。
+ */
+export function generatePersonality(prng: Prng): PersonalityProfile {
+  const riskAppetite =
+    RISK_APPETITES[randomIndex(prng, RISK_APPETITES.length)] ?? 'STEADY';
+  const teamFocus =
+    TEAM_FOCUSES[randomIndex(prng, TEAM_FOCUSES.length)] ?? 'PROTECTOR';
+  const castStyle =
+    CAST_STYLES[randomIndex(prng, CAST_STYLES.length)] ?? 'BURST_DUMP';
+  const quirkDraw = randomIndex(prng, QUIRK_IDS.length + 1);
+  const quirk =
+    quirkDraw < QUIRK_IDS.length ? (QUIRK_IDS[quirkDraw] ?? null) : null;
+  return { riskAppetite, teamFocus, castStyle, quirk };
+}
+
+/**
+ * 确定性英雄构筑生成器（Slice 5，Slice 6 扩展可选性格）。
  * - 使用注入的 Prng 从该职业技能池无放回抽取 1 BASIC + 1 MOBILITY + 3 CORE + 1 ULTIMATE；
  * - 默认不做五维波动（five 与职业原型完全一致）；
  * - options.variance = true 时施加轻微零和波动（总和仍为 100，单项 >= 5）；
+ * - options.personality = true 时在技能/五维抽签之后调用 generatePersonality（额外消费 4 次 PRNG）；
+ *   传入 PersonalityProfile 则显式附带；缺省 / false 不附带且不消费 PRNG；
  * - 输出可直接喂给 runBattle 的 BattleUnitSetup。
  */
 export function generateHeroBuild(
   archetype: ArchetypeId,
   prng: Prng,
-  options: HeroBuildOptions = {},
-): HeroBuild {
+  options: HeroBuildOptions & HeroBuildPersonalityOptions = {},
+): HeroBuildWithPersonality {
   const config: ArchetypeConfig | undefined = ARCHETYPES[archetype];
   if (!config) {
     throw new Error(`未知职业原型：${String(archetype)}`);
@@ -134,7 +165,17 @@ export function generateHeroBuild(
           spi: baseFive.spi,
         };
 
-  const setup: BattleUnitSetup = {
+  let personality: PersonalityProfile | undefined;
+  if (options.personality === true) {
+    personality = generatePersonality(prng);
+  } else if (
+    options.personality !== undefined &&
+    options.personality !== false
+  ) {
+    personality = { ...options.personality };
+  }
+
+  const setup: BattleUnitSetupWithPersonality = {
     id: options.unitId ?? `${archetype.toLowerCase()}-hero`,
     teamId: options.teamId ?? 'team-a',
     five,
@@ -145,6 +186,7 @@ export function generateHeroBuild(
     energy: options.energy ?? BALANCE.action.defaultInitialEnergy,
     skills,
     ...(config.summonCap !== undefined ? { summonCap: config.summonCap } : {}),
+    ...(personality !== undefined ? { personality } : {}),
   };
 
   return {
@@ -155,5 +197,6 @@ export function generateHeroBuild(
     ...(config.summonCap !== undefined ? { summonCap: config.summonCap } : {}),
     skills,
     setup,
+    ...(personality !== undefined ? { personality } : {}),
   };
 }

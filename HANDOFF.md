@@ -1,7 +1,7 @@
 # HANDOFF.md — arena-wind-tunnel
 
 ## 当前阶段
-Phase 1 · **Slice 5 已完成并封版**（下一切片：Slice 6）
+Phase 1 · **Slice 6 已完成并封版**（下一切片：Slice 7）
 
 ## 已完成切片
 
@@ -94,7 +94,29 @@ Phase 1 · **Slice 5 已完成并封版**（下一切片：Slice 6）
   - `npm test`：79 / 79 通过（既有 60 + Slice 5 共 19）
   - 零 `Math.random()`、零 `Date.now()`、零 `any`
 
-## 下一切片（Slice 6）
-- 目标：Utility AI（3 轴性格 + 怪癖 + 技能意图评分）与 1v1 完整可运行对局。
-- 约束：单切片推进，严禁提前实现 Slice 7；Utility AI 必须过滤 `effect.kind === 'passive'`，永不主动施放被动。
+### Slice 6：Utility AI（3 轴性格 + 怪癖 + 技能意图评分）与 1v1 完整自动对局
+- 完成文件：
+  - `src/types/ai.ts`：`RiskAppetite`（`BERSERKER`/`CAUTIOUS`/`STEADY`）、`TeamFocus`（`PROTECTOR`/`FINISHER`/`GIANT_SLAYER`）、`CastStyle`（`BURST_DUMP`/`REACTIVE`）、`QuirkId`（`WALL_BANGER`/`BLOODLUST`/`OVERCAUTIOUS`/`SPELL_WEAVER`）、`PersonalityProfile`、`DEFAULT_PERSONALITY`、`PersonalityProfileLookup`、`UtilityAiOptions`/`UtilityAiConfig` 及 roster 交叉扩展类型（`HeroBuildPersonalityOptions`/`HeroBuildWithPersonality`/`BattleUnitSetupWithPersonality`）
+  - `src/core/roster.ts`：新增确定性 `generatePersonality(prng)`（3 轴 + 0～1 怪癖，固定消费 4 次 PRNG）；`generateHeroBuild` 支持可选 `personality?: boolean | PersonalityProfile`（默认不附带且不额外消费 PRNG，显式传 `true` 时在技能与波动之后消费）
+  - `src/core/ai.ts`：`createUtilityAi(profilesByUnitId, options?)` 实现 Slice 4 `DecisionProvider`——硬过滤（永不施放 passive；冷却/能量/射程满足；满血 HEAL、无 Debuff CLEANSE、召唤人口已满均硬拦截）、索敌降权（敌方召唤物 ×0.35 除非射程内无本体；`FINISHER` 低血 / `GIANT_SLAYER` 高血上限 / `PROTECTOR` 贴脸近战加权）、技能意图效用评分 + 3 轴/怪癖修正（含 `REACTIVE` 对 `WINDUP`（前摇 ≥300ms 大倍率）提升 CC/SHIELD/KITE）、移动与确定性切向绕柱、`isSummon` 单位内置确定性 AI
+  - `tests/ai.test.ts`：性格差异行为（`REACTIVE` 刺客打断读条大奶、30% 残血 `CAUTIOUS` vs `BERSERKER`、满血 HEAL / 无 Debuff CLEANSE / passive 过滤、正向 CLEANSE、纯被动零施放）、召唤降权与召唤物行动（本体与召唤物同射程锁本体、真实死灵骷髅移动、带技能召唤物接近并造成伤害）、隔柱绕行防卡死、50 场全职业不变式与确定性回放、性格生成器与 `generateHeroBuild` 扩展共 13 项
+- 已固化规则（同步写入 `docs/spec.md`）：
+  - 满血 HEAL 既评分 ×0.05 又在候选硬过滤中拒绝；无负面状态 CLEANSE 不进入候选；召唤人口已满跳过 SUMMON 施法；同分按 `skillId` 字典序较小者胜。
+  - 引擎 `SkillDef` 不含 `intents`，AI 以类型安全可选读取 + 按 `effect` 形态推断兜底。
+  - 射程门槛按最近任意敌方判定、走位/风筝/撤退按选中目标距离判定；近战停步阈值 `min(ideal + 15, max(27.5, attackReach - 5))`。
+  - 绕柱按 `pillar.radius + unit.radius + 14` 扩张做切向绕行，等代价平手按「更小 y 优先、再更小 x」；引擎近战判定按圆心距、不检查石柱遮挡（贴柱仍可命中），绕柱逻辑只服务移动寻路。
+  - 召唤物优先追击最近的敌方非召唤英雄本体，无敌方英雄时攻击最近的任意敌方单位。
+- 50 场抽样基线（5 职业 × 5 职业 × 2 站位变体 = 50，种子 `5000 + n*17`，`recordEvents: true`）：
+  - **超时 0 场**（50/50 `ELIMINATION`），平均 `439.3 ticks ≈ 21,966 ms ≈ 22.0s`；最短 166 ticks（`MAGE vs ASSASSIN v0`），最长 1030 ticks（`PRIEST vs PRIEST v0`）。
+  - 职业胜负：`WARRIOR` 18/20（均 397.3 ticks / 均伤 1620）、`PRIEST` 14/20（733.8 / 1564）、`ASSASSIN` 8/20（307.4 / 1046）、`MAGE` 5/20（354.1 / 1457）、`NECROMANCER` 5/20（404.0 / 1260）。
+- 验收记录：
+  - `npx tsc --noEmit`：通过
+  - `npm test`：92 / 92 通过（既有 79 + Slice 6 共 13）
+  - 零 `Math.random()`、零 `Date.now()`、零 `any`
+
+## 下一切片（Slice 7）待办
+- 目标：千场数值风洞调度器 + 4 份体检报表 CLI（5x5 职业胜率矩阵、对局时长分布、盲盒爆冷率、超模/废品技能与性格雷达），并产出首份千场基线报告。
+- 约束：单切片推进；风洞调度与报表只做统计与输出，不得改动战斗核心公式；死灵召唤物普攻补齐涉及 `entities.ts` 平衡改动，需先跑完首份千场基线留档。
+- 已知发现（Slice 6 遗留，需在 Slice 7 首份千场基线报告后作为**第一轮调参修复项**处理）：
+  - **死灵召唤物当前 `skills: []` 无普攻**：引擎 `buildSummonUnit` 固定生成空技能与 0 能量，真实骷髅仅能追击移动而无法造成伤害；需补齐召唤物普攻，并同步平衡 5 职业数值（50 场基线中 `WARRIOR` 18/20、`PRIEST` 14/20 明显偏强，`MAGE` / `NECROMANCER` 各 5/20 偏弱，`PRIEST` 对局均拖至 733.8 ticks）。
 
