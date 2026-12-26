@@ -787,12 +787,23 @@ export function formatReportMarkdown(report: WindTunnelReport): string {
 
   lines.push(`### 4.2 技能雷达（${skillRadar.rows.length} 项）`, '');
   lines.push(
-    '| 技能 ID | 名称 | 职业 | 槽位 | 登场 | 胜 | 胜率 | 偏离 50% | 场均伤害 | 场均治疗 | 场均护盾 | 标记 |',
+    '> 补充口径：「相对本职业偏差」= 该技能登场胜率 − 所属职业总胜率（见报表 1.1），用于区分「职业强弱」与「单技能强弱」。',
   );
-  lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|');
+  const archetypeWinRate = new Map<string, number>();
+  for (const row of archetypeMatrix.rows) {
+    archetypeWinRate.set(row.archetype, row.winRate);
+  }
+  lines.push(
+    '| 技能 ID | 名称 | 职业 | 槽位 | 登场 | 胜 | 胜率 | 偏离 50% | 相对本职业偏差 | 场均伤害 | 场均治疗 | 场均护盾 | 标记 |',
+  );
+  lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
   for (const row of skillRadar.rows) {
+    const relativeDeviation =
+      row.archetype === null
+        ? '-'
+        : signedPct(row.winRate - (archetypeWinRate.get(row.archetype) ?? 0.5));
     lines.push(
-      `| ${row.skillId} | ${row.name} | ${row.archetype ?? '-'} | ${row.slot ?? '-'} | ${row.appearances} | ${row.wins} | ${pct(row.winRate)} | ${signedPct(row.deviationFromEven)} | ${num(row.avgDamageDealt)} | ${num(row.avgHealingDone)} | ${num(row.avgShieldAbsorbed)} | ${flagText(row.flag)} |`,
+      `| ${row.skillId} | ${row.name} | ${row.archetype ?? '-'} | ${row.slot ?? '-'} | ${row.appearances} | ${row.wins} | ${pct(row.winRate)} | ${signedPct(row.deviationFromEven)} | ${relativeDeviation} | ${num(row.avgDamageDealt)} | ${num(row.avgHealingDone)} | ${num(row.avgShieldAbsorbed)} | ${flagText(row.flag)} |`,
     );
   }
   lines.push('');

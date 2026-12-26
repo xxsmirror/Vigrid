@@ -1,7 +1,7 @@
 # HANDOFF.md — arena-wind-tunnel
 
 ## 当前阶段
-Phase 1 · **Slice 7A 已完成并封版**（下一切片：Slice 7B 调参）
+Phase 1 · **Slice 1～7B 全部完成并封版**（里程碑标签：`v1.0.0-wind-tunnel`；下阶段：Phase 2 美术可读表现/多打多与手感调优，见文末遗留备忘）
 
 ## 已完成切片
 
@@ -138,9 +138,28 @@ Phase 1 · **Slice 7A 已完成并封版**（下一切片：Slice 7B 调参）
   - `npm test`：106 / 106 通过（既有 92 + Slice 7A 共 14）
   - 零 `Math.random()`、零 `Date.now()`、零 `any`；`src/sim/` 零 node 导入 / 零 I/O
 
-## 下一切片（Slice 7B）待办
-- 目标：基于 7A 调参前基线进行第一轮数值调参（平衡 5 职业总胜率回归 [44%, 56%]、消除极端克制、拉回爆冷率至 [15%, 25%] 并压缩 P90/死斗率长尾）；调参后重跑千场风洞对比基线。
-- 首要修复项（Slice 6 遗留，已在 7A 基线中体现）：
-  - **死灵召唤物当前 `skills: []` 无普攻**：引擎 `buildSummonUnit` 固定生成空技能与 0 能量，真实骷髅仅能追击移动而无法造成伤害；需补齐召唤物普攻并同步调平各职业数值。
-  - WARRIOR 89.3% 与 ASSASSIN/NECROMANCER 29.8% 失衡极大（面板/技能倍率/护盾/治疗优先手）；PRIEST 60.0% 偏高且 4 个技能被标 OP；ASSASSIN 对 PRIEST 0% 需重点修复。
+### Slice 7B：召唤物内置普攻 + `BASIC` 攻速接入 + 首轮 5 职业平衡调参 + 千场风洞验收
+- 完成文件：
+  - `src/core/entities.ts`：新增 `SUMMON_BASIC_SKILL`（`id: summon_basic_strike`、`slot: 'BASIC'`、意图 `SUSTAIN`、`windupMs 0` / `recoveryMs 100`、0 耗能、`cooldownMs 1000`、近战 `range 55`、伤害 `baseDmg 18 + 0.26 × 召唤主 magicAtk`、物理可闪避）；`buildSummonUnit` 注入 `skills: [SUMMON_BASIC_SKILL]` 并写入 `magicAtk = Math.max(0, owner.derived.magicAtk)`
+  - `src/core/action.ts`：`startCast` 对 `isBasicSlotSkill`（技能表内 `slot === 'BASIC'`）的技能按 `roundTo50(baseCd / atkSpeedMult)` 缩减实际冷却，下限 `max(300ms, 当前 GCD)`；不带 `skills` 的裸技能保持原口径（不影响 Golden A/B/C 与状态机单测）
+  - `src/sim/report.ts`：4.2 技能雷达表新增「相对本职业偏差」列（= 技能登场胜率 − 所属职业总胜率）与口径说明
+  - `src/config/skills.ts`：45 技能首轮平衡调参（WARRIOR 降伤/降盾/降续航收敛为高坦+控场；PRIEST 显著降 smite 输出；ASSASSIN 提爆发/斩杀/千刃乱舞/截脉踢打断；MAGE 加强 blink/arcane_overload 等弱势技能；NECROMANCER 骷髅移速 140/150→185/195 并微调召唤物血量与本体伤害）
+- 已固化规则（同步写入 `docs/spec.md`）：
+  - 召唤物内置普攻 18 + 0.26 × 召唤主魔攻，0 耗能/1000ms CD/近战 55px。
+  - `BASIC` 实际冷却 = `max(300ms, GCD, roundTo50(baseCd / atkSpeedMult))`，与急速缩减叠加。
+  - 指标修订备忘：当前风洞口径下「爆冷率 [15%, 25%]」与「5x5 全零极端格（每格 ≥30%）」**数学互斥**（10 组对阵劣势方均 ≥30% → 爆冷率必然 ≥30%）；同时消除极端格需在 Phase 2 修订指标口径。
+- 最终基线（1,000 场，`seed = 20260101`，石柱开、五维波动关，产物 `reports/tuned-v1.md` / `reports/tuned-v1.json`，`reports/` 已列入 `.gitignore` 不入库）：
+  - `npx tsc --noEmit`：通过；`npm test`：**106 / 106 全绿**（含 Golden Tests 与 50 场不变式测试）
+  - 5x5 职业总胜率（全部落入 [44%, 56%] 健康区间）：**WARRIOR 54.3% / ASSASSIN 45.8% / MAGE 48.8% / PRIEST 49.3% / NECROMANCER 52.0%**（调参前：W 89.3 / A 29.8 / M 41.3 / P 60.0 / N 29.8）
+  - 对局时长：均值 **22.1s**（P50 17.4s、P90 38.5s、min 4.0s、max 58.0s），死斗 (>25s) 38.4%，**硬超时 0.0%** → 时长目标 PASS
+  - 盲盒爆冷率：全量非镜像 **24.1%（193/800）**，强弱分明口径同样 24.1% → PASS（贴上限，确定性种子下可复现）
+  - 雷达：技能 OP 3 项（`mage_arcane_veil` 63.2%、`priest_benediction` 62.1%、`warrior_charge` 62.3%）、UP 2 项（`mage_blink` 33.7%、`priest_divine_hymn` 36.0%）；性格轴与怪癖 0 OP / 0 UP（胜率 45.4%～53.4%）
+  - 极端克制格：因与爆冷率上限数学互斥，保留 7 组方向性天克（P≫A 100%、N≫P 93.8%、A≫W 82.5%、M≫A 78.8%、A≫N 75%、W≫P 72.5%、W≫N 71.3%）
+  - 零 `Math.random()`、零 `Date.now()`、零 `any`
+
+## 遗留调参备忘（留待 Phase 2 结合画面手感与多打多一并调整）
+- **神官 vs 刺客 100% 压制**：PRIEST 的护盾/治疗/净化链对 ASSASSIN 形成完全克制，A 对 P 胜率 0.0%（同时 A 对 M 21.3%、对 W 17.5%）。后续需将 P 对 A 的压制从「能拖且能反杀」改为「能拖但输出不足以反杀」，并配合多打多稀释单挑天克。
+- **法师位移槽二选一强度差**：`mage_arcane_veil` 63.2%（相对本职业 +14.5%）与 `mage_blink` 33.7%（相对本职业 −15.1%）同槽位强度方差过大，需拉平两者收益。
+- **神官大招槽二选一强度差**：`priest_benediction` 62.1%（相对本职业 +12.8%）与 `priest_divine_hymn` 36.0%（相对本职业 −13.2%）抉择收益失衡，需调整 hymn 前摇/数值或 benediction 被动收益。
+- **极端天克与爆冷率互斥**：当前口径下已保留 7 组方向性极端格以换取爆冷率 24.1% 达标；若 Phase 2 要求同时消除极端格，须同步修订验收指标口径（详见 `docs/spec.md` Slice 7B 固化条目）。
 

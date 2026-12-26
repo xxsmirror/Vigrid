@@ -16,6 +16,26 @@ function hasActiveStun(unit: ActionUnit): boolean {
   );
 }
 
+/** 运行时技能槽位载体的最小结构（英雄技能池与召唤物内置普攻均携带 slot）。 */
+interface SkillSlotCarrier {
+  readonly id: string;
+  readonly slot?: string;
+}
+
+/**
+ * 判断待施放技能在该单位的技能表中是否标注为 BASIC 普攻槽位。
+ * 未携带 skills 或未标注 slot 的技能（如状态机单测的裸技能）返回 false，保持既有冷却口径不变。
+ */
+function isBasicSlotSkill(unit: ActionUnit, skillId: string): boolean {
+  const carrier = unit as ActionUnit & { skills?: readonly SkillSlotCarrier[] };
+  const skills = carrier.skills;
+  if (!Array.isArray(skills)) return false;
+  for (const skill of skills) {
+    if (skill.id === skillId) return skill.slot === 'BASIC';
+  }
+  return false;
+}
+
 /** 同步递减所有技能冷却、充能恢复与 GCD。 */
 function tickCooldowns(unit: ActionUnit, tickMs: number): void {
   for (const skillId of Object.keys(unit.cooldowns)) {
@@ -120,8 +140,20 @@ export function startCast(
 
   const windupMs = Math.max(0, roundTo50(spec.windupMs));
   const recoveryMs = Math.max(0, roundTo50(spec.recoveryMs));
-  const cooldownMs = Math.max(0, roundTo50(spec.cooldownMs));
+  const baseCooldownMs = Math.max(0, roundTo50(spec.cooldownMs));
   const gcdMs = ignoresGcd ? 0 : computeGcdMs(unit.derived.haste);
+  // BASIC 普攻实际冷却受攻速缩减：basicCd = roundTo50(baseCd / atkSpeedMult)，
+  // 下限不低于 300ms 与当前 GCD（两者取大）。
+  let cooldownMs = baseCooldownMs;
+  if (isBasicSlotSkill(unit, spec.skillId)) {
+    const atkSpeedMult = Math.max(
+      BALANCE.cooldown.minHasteFactor,
+      unit.derived.atkSpeedMult,
+    );
+    const scaledCd = roundTo50(baseCooldownMs / atkSpeedMult);
+    const floorMs = Math.max(300, gcdMs);
+    cooldownMs = Math.max(floorMs, scaledCd);
+  }
 
   const context: CastContext = {
     skillId: spec.skillId,

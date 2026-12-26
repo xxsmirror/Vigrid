@@ -719,6 +719,33 @@ function resolveAllyTarget(
 /* 召唤物系统                                                          */
 /* ------------------------------------------------------------------ */
 
+/** 召唤物内置近战普攻：0 耗能、短 CD，伤害吃召唤主 magicAtk 适度系数。 */
+interface SummonBasicSkillDef extends SkillDef {
+  readonly slot: 'BASIC';
+  readonly intents: readonly ['SUSTAIN'];
+}
+
+const SUMMON_BASIC_SKILL: SummonBasicSkillDef = {
+  id: 'summon_basic_strike',
+  slot: 'BASIC',
+  intents: ['SUSTAIN'],
+  windupMs: 0,
+  recoveryMs: 100,
+  energyCost: 0,
+  cooldownMs: 1000,
+  effect: {
+    kind: 'melee',
+    range: 55,
+    damage: {
+      baseDmg: 18,
+      scaling: 'magicAtk',
+      ratio: 0.26,
+      school: 'physical',
+      dodgeable: true,
+    },
+  },
+};
+
 /** 构造一只召唤物运行态单位（极低质量 0.2、半径 12px）。 */
 function buildSummonUnit(
   state: BattleState,
@@ -740,6 +767,8 @@ function buildSummonUnit(
     hpRegenPerSec: 0,
     energyRegenPerSec: 0,
     moveSpeed: spec.moveSpeed ?? 0,
+    // 召唤物普攻按召唤主当前魔攻结算（适度系数写在技能 ratio 中）。
+    magicAtk: Math.max(0, owner.derived.magicAtk),
   };
 
   const summon: BattleUnit = {
@@ -749,7 +778,7 @@ function buildSummonUnit(
     ownerId: owner.id,
     summonCap: BALANCE.summon.maxCount,
     moveDir: { x: 0, y: 0 },
-    skills: [],
+    skills: [SUMMON_BASIC_SKILL],
     spawnTick: state.tick,
     despawned: false,
     deathHandled: false,
