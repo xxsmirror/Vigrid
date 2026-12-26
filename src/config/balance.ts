@@ -151,6 +151,8 @@ export const BALANCE = {
   action: {
     /** 默认能量上限 */
     defaultMaxEnergy: 100,
+    /** 默认开局能量（未显式传入 energy 时使用） */
+    defaultInitialEnergy: 30,
     /** 前摇被打断时，该技能进入实际冷却的比例 */
     interruptCdPenaltyRatio: 0.5,
     /** 前摇被打断时，扣除能量消耗的比例 */
@@ -164,5 +166,21 @@ export const BALANCE = {
     heartbeatHpLossRatio: 0.025,
     mass: 0.2,
     aggroWeight: 0.35,
+    /** 击杀召唤物溢出伤害溅射搜索半径（px，优先召唤主） */
+    overflowRadius: 150,
+    /** 击杀召唤物返还击杀技能剩余冷却比例 */
+    killCdRefundRatio: 0.3,
+    /** 多只召唤物连续生成时的间距（px） */
+    spawnSpacing: 30,
+    /** 召唤技能默认相对施法者的生成偏移 */
+    defaultSpawnOffset: { x: 40, y: 0 },
+  },
+
+  /** 拾取物（Slice 4 使用） */
+  pickup: {
+    /** 可拾取触发半径（px，圆心距） */
+    radius: 24,
+    /** 拾取物默认存在时长（ms） */
+    maxLifetimeMs: 10000,
   },
 } as const;

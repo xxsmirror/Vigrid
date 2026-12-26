@@ -1,7 +1,7 @@
 # HANDOFF.md — arena-wind-tunnel
 
 ## 当前阶段
-Phase 1 · **Slice 3 已完成并封版**（下一切片：Slice 4）
+Phase 1 · **Slice 4 已完成并封版**（下一切片：Slice 5）
 
 ## 已完成切片
 
@@ -53,6 +53,26 @@ Phase 1 · **Slice 3 已完成并封版**（下一切片：Slice 4）
   - `npm test`：49 / 49 通过
   - 零 `Math.random()`、零 `Date.now()`、零 `any`
 
-## 下一切片（Slice 4）
-- 目标：战场实体（弹道、地面区域、召唤物防崩铁律、拾取物）与事件流回放器（跑通 Golden Case C 全部）。
-- 约束：继续遵守单切片推进，严禁提前实现 Slice 5+（技能池、AI、千场风洞等）。
+### Slice 4：战场实体（弹道/地面区域/召唤物防崩铁律/拾取物）与无头主循环事件流
+- 完成文件：
+  - `src/types/events.ts`：`BattleEvent` 可辨识联合（CAST_START/ACTIVATE/INTERRUPT、DAMAGE、HEAL、WALL_SLAM、STATUS_APPLY/EXPIRE、PROJECTILE_SPAWN/HIT、ZONE_SPAWN/TICK、SUMMON_SPAWN/DESPAWN/OVERFLOW/DECAY、PICKUP_SPAWN/COLLECT、UNIT_DEATH、BATTLE_END）与 `BattleResult` / `BattleStats` / `BattleTeamSummary` / `BattleUnitSnapshot`
+  - `src/types/entities.ts`：`BattleUnit` 完整运行态、`BattleUnitSetup`（含可选 `shield` / `trauma`）、`Projectile`、`GroundZone`、`Pickup`、轻量 `SkillDef`、`DecisionProvider` / `DecisionContext` / `UnitCommand`
+  - `src/config/balance.ts`：`action.defaultInitialEnergy = 30`；新增 `summon`（`overflowRadius = 150`、`killCdRefundRatio = 0.30`、`spawnSpacing = 30`、`defaultSpawnOffset = {40, 0}` 等）与 `pickup`（`radius = 24`、`maxLifetimeMs = 10000`）
+  - `src/core/entities.ts`：`stepProjectiles`、`stepGroundZones`、`stepPickups`、`spawnSummon`（FIFO 驱逐）、`stepSummonDecay`、`handleSummonKilled`（溢出溅射 + 返 CD）、`despawnSummonsOfOwner`、`activateSkill`、`buildDecisionContext`、`recordDamageOutcome`、`settleUnitDeaths` 等
+  - `src/core/engine.ts`：`runBattle(config)`，固定 50ms / 20Hz、`MAX_TICKS = 1200`、单 Tick 确定性顺序、60s 超时裁决、`BattleStats` 与终局快照
+  - `tests/entities-engine.test.ts`：Golden Case C 场景 1/2、召唤人口 FIFO 驱逐、弹道/地面区域/拾取物、确定性回放与日志开关、60s 硬超时裁决共 11 项
+- 已固化规则（同步写入 `docs/spec.md`）：
+  - 开局能量默认 `30`（未显式传 `energy` 时）；单 Tick 顺序 `决策钩子 → tickStatuses → stepActionState(ACTIVE 生效) → 移动/伪Z轴/软挤开/钳位 → 弹道/区域/拾取物 → 500ms 心跳 → 死亡清算与胜负`；`elapsedTicks = 决胜/超时 Tick 序号 + 1`，`BATTLE_END` 记录当前 tick/timeMs。
+  - 弹道直线匀速（`projSpeedScale` 缩放）、自动瞄准最近敌方、边界与启用中石柱销毁不穿墙、超射程销毁；区域半径走 `aoeScale`、按 `tickIntervalMs` 周期生效、到期 Tick 先结算最后一次再销毁；拾取物仅存活英雄可拾取（24px 圆心距）、超时消失。
+  - 召唤上限 FIFO 驱逐仅发 `SUMMON_DESPAWN(CAP_EVICTED)`（不发 `SUMMON_OVERFLOW`）；`SUMMON_OVERFLOW` 仅用于召唤物被击杀的溢出溅射（150px 内优先召唤主，`isSecondary` 真伤，返击杀者剩余 CD 30% 对齐 50ms）；本体阵亡同 Tick 全消（`OWNER_DEAD`）；新增 `SUMMON_DECAY` 事件；生成当 Tick 不衰减；`mass = 0.2`、半径 12px。
+  - `recordEvents` 默认 `false`（`events` 为 `[]`，其余结果与开启录制一致）；同 seed/阵容/决策 100% 复现；60s 超时按剩余英雄血量百分比 → 总有效伤害 → 阵营 ID 字典序裁决（硬上限防死循环）。
+  - 撞墙由 `performKnockback` 追加 `applyHardControl` 并同发 `WALL_SLAM` + `STATUS_APPLY`（不补发 `DAMAGE`）；`HEAL` 仅 `actualHeal > 0` 时发射。
+- 验收记录：
+  - `npx tsc --noEmit`：通过
+  - `npm test`：60 / 60 通过
+  - 零 `Math.random()`、零 `Date.now()`、零 `any`
+
+## 下一切片（Slice 5）
+- 目标：5 大标准职业 × 结构化随机 6 技能池（每职业 8～10 技能供抽取，约 45 技能），覆盖近战/弹道/区域/治疗/护盾/召唤/位移/状态等技能数据与意图标签。
+- 约束：继续遵守单切片推进，严禁提前实现 Slice 6+（Utility AI、千场风洞等）。
+

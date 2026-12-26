@@ -59,6 +59,20 @@
 - **霸体与连控 DR**：第 4 次连控同时清空 DR 链、写 `immunityUntilMs = nowMs + 4000` 并挂载 4000ms `unstoppable` 状态；`DEAD`/`invulnerable`/`unstoppable` 期间硬控直接免疫且不调用 `resolveHardCc`、不写 DR 链；霸体到期后重新从 100% 计算。
 - **属性修正时长**：`statMod` 默认按非增益处理（时长不缩放、可净化），仅输入显式 `buff: true` 时享受 `buffDurationMult` 缩放且不可净化。
 
+### 战场实体、无头主循环与事件流约定（Slice 4 固化）
+- **开局能量**：`defaultInitialEnergy = 30`，`energy = setup.energy ?? 30`（需满能量开局的对局/测试显式传入 `energy`）；冷却与状态默认空。
+- **无头主循环**：固定步长 `50ms`（20Hz）、硬上限 `1200 ticks`。单 Tick 确定性顺序：`决策钩子 → tickStatuses → stepActionState(含 ACTIVE 生效) → 移动/伪Z轴/软挤开/钳位 → stepProjectiles/stepGroundZones/stepPickups → 500ms 心跳(英雄+召唤物衰减) → 死亡清算(含本体亡清召唤)与胜负判定`。决策钩子最先执行，本 Tick 刚 `startCast` 成功的单位跳过本 Tick `stepActionState`（200ms 前摇在 Tick 1~4 递减、Tick 4 踏入 ACTIVE；`windupMs = 0` 时决策阶段立刻发 `CAST_ACTIVATE`）。
+- **耗时与结束事件**：`elapsedTicks = 决胜/超时 Tick 序号 + 1`，`elapsedMs = elapsedTicks * 50`；`BATTLE_END` 记录当前 `tick` 与 `timeMs`（场景 2 为 tick 41 / 2050ms，超时为 tick 1199 / 59950ms、elapsed 1200 / 60000ms）。
+- **日志开关与确定性回放**：`recordEvents` 默认 `false`，此时 `events` 为 `[]`，但胜负、耗时、`finalUnits` 与 `stats` 与开启录制时完全一致；相同 `seed` + 阵容 + 决策连续运行可 100% 复现（含完整 `events[]`）。
+- **胜负与 60s 超时裁决**：仅统计存活英雄（召唤物不计入）；至少一方英雄全灭立即以 `ELIMINATION` 结束（仅一方存活即该方胜；0 队存活时按裁决选胜者）。1200 ticks 未分胜负判 `TIMEOUT`，裁决顺序：剩余英雄总血量百分比 → 阵营总有效伤害（含召唤物，取累计 `damageDealt`）→ 阵营 ID 字典序较小者胜；循环硬上限保证永不死循环。
+- **弹道**：直线匀速飞行，速度乘施法者 `projSpeedScale`；未指定方向时自动瞄准最近敌方（距离升序、平手按 unitId 字典序），无敌人时沿施法者 `moveDir` 归一化方向，否则 `{1,0}`；支持 `pierceCount` 逐次扣减并继续飞行；命中敌方结算伤害/控制；触碰边界或启用中的石柱（`pillarsEnabled`）即销毁不穿墙；超过射程销毁；生成当 Tick 不步进。
+- **地面区域与拾取物**：区域半径乘施法者 `aoeScale`，按 `tickIntervalMs` 周期对阵营相符单位生效；到期 Tick 若恰好赶上周期先结算最后一次再销毁（500ms duration / 250ms interval → Tick 5、10）；范围与拾取判定均用圆心距 `≤ radius`。拾取物仅存活英雄可拾取（召唤物踩过不触发），触发回血（受死斗与创伤上限约束）/回能（钳位至 `maxEnergy`）/增益后销毁；默认触发半径 `24px`、寿命 `10000ms`，超时自动消失；生成当 Tick 不结算也不计时。
+- **召唤物防崩铁律**：人口上限默认 `3`（可按单位配置至 `4`），超限时按 FIFO 驱逐最早召唤的存活召唤物，只发 `SUMMON_DESPAWN(CAP_EVICTED)`（不发射 `SUMMON_OVERFLOW`）；`mass = 0.2`、半径 `12px`，直接复用 `resolveSoftSeparation`；生成当 Tick 不参与衰减；每 500ms 心跳直接扣 `2.5% maxHp`（不触发创伤/受击涨怒，归零销毁并发 `SUMMON_DECAY` + `UNIT_DEATH` + `SUMMON_DESPAWN(DECAY)`）；多只按 `spawnOffset` 且沿 X 每只递增 `30px` 排布（默认偏移 `{40, 0}`）。
+- **召唤物击杀溢出与返 CD**：`SUMMON_OVERFLOW` 仅表示召唤物被击杀时的溢出伤害溅射。仅主伤害击杀且 `overflow = postMitDmg - hpBeforeHit > 0` 时发射 `SUMMON_OVERFLOW`（含 `summonId / ownerId / killerId / skillId / overflow / splashTargetId`），并将 `overflow` 作为 `isSecondary: true` 真实伤害（固定 0.5 PRNG 无随机、不暴击、`triggerSummonKill: false` 不递归）溅射给 `150px` 内最近敌方（优先召唤主）；同时立即返还击杀者该技能剩余冷却的 `30%`（`roundTo50` 对齐 50ms，新 CD = `roundTo50(remaining - refund)`）。
+- **本体阵亡清场与离场事件语义**：召唤主 `hp <= 0` 时同 Tick 销毁名下全部存活召唤物并发 `SUMMON_DESPAWN(OWNER_DEAD)`（不再发 `UNIT_DEATH`）；被击杀/衰减死亡发 `UNIT_DEATH` + `SUMMON_DESPAWN(KILLED/DECAY)`；FIFO 驱逐只发 `SUMMON_DESPAWN(CAP_EVICTED)`。`settleUnitDeaths` 统一清算所有 `hp <= 0` 的存活单位；`BattleUnitSetup` 支持可选 `shield` / `trauma` 初始值。
+- **撞墙事件**：`applyKnockback` 不直接改写 `drState`；技能击退撞墙由 `performKnockback` 追加 `applyHardControl` 复算 `cc`，同时发 `WALL_SLAM`（含 `stunAppliedMs`）与 `STATUS_APPLY`；`WALL_SLAM` 伤害只记统计并在事件中携带，不额外补发 `DAMAGE`。
+- **心跳与治疗事件**：`HEAL` 仅在 `actualHeal > 0` 时发射（满血心跳不产生 `HEAL(0)`）；心跳自然回血 `sourceId = null`，HoT 的 `sourceId` 取状态来源、缺省为受疗者自身；DoT 致命在事件/统计中记为 `sourceKind: 'dot'`、`isSecondary: true`、`attackerUnitId: null`。
+
 ## 4. 首批 5 大标准测试职业与 6 技能骨架
 每名英雄拥有固定骨架：**1 普攻 + 1 位移/战术 + 3 核心主动 + 1 质变被动/大招**。每个技能均绑定 AI 意图标签（`intent: BURST | SUSTAIN | CC | GAP_CLOSE | KITE | SHIELD | HEAL | SUMMON | EXECUTE`），供 Utility AI 统一评分。
 
