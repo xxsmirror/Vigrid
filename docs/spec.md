@@ -49,6 +49,16 @@
   - **死斗疲劳（25s 起）**：`overtime = max(0, elapsedSec - 25)`；`suddenDeathDmgMult = 1 + overtime * 0.06`；`suddenDeathHealMult = max(0.15, 1 - overtime * 0.05)`。
   - **召唤铁律**：单人上限 `3`（特定被动可至 `4`）；每 500ms 心跳自然掉 `2.5% maxHp`（即 5%/s）；极低质量 `mass = 0.2`（英雄可直接挤开）；索敌权重降低（默认 `0.35x`，仅当无英雄在射程内或被嘲讽时优先打召唤物）。
 
+### 动作状态机、状态效果与心跳约定（Slice 3 固化）
+- **ACTIVE 判定帧**：前摇归零的 Tick 状态置为 `ACTIVE` 并返回触发判定信号；下一 Tick 转入 `RECOVERY` 并从该 Tick 起扣减后摇（200ms 前摇 + 250ms 后摇 → Tick 4 `ACTIVE`、Tick 9 回 `IDLE`）；前摇为 0 时 `startCast` 直接进入 `ACTIVE` 并立即结算。
+- **资源结算点与打断**：前摇期间不预扣资源；踏入 `ACTIVE` 时一次性扣除完整能量、进入完整冷却、触发 GCD、消耗一层充能。前摇被硬控打断时不踏入 `ACTIVE`、不消耗充能，仅扣 50% 能量（不取整）并令技能进入 50% 实际冷却（对齐 50ms）；`RECOVERY`/`ACTIVE` 吃硬控直接转 `STUNNED`，不回滚已触发效果。
+- **每 Tick 调用顺序与终态**：`tickStatuses → stepActionState → stepHeartbeat`；`STUNNED` 在生效眩晕全部消失后由 `stepActionState` 恢复 `IDLE`；`DEAD` 为终态，不再递减 CD、不再心跳。
+- **心跳结算**：仅 `tick > 0 && tick % 10 === 0` 执行，顺序固定为自然回血 → 自然回能 → DoT → HoT。DoT 走 7 步伤害管线（固定 PRNG 0.5 无随机、`isSecondary: true` 不触发任何钩子、默认真伤、吃死斗增伤、可致死并转化 18% 创伤）；DoT 致死后立刻切 `DEAD` 并跳过本 Tick 剩余 DoT/HoT，后续心跳不复活。自然回血与 HoT 吃死斗回血衰减与创伤上限；自然回能不受死斗衰减、钳位至 `maxEnergy`。
+- **HoT 与治疗倍率**：HoT 施加时按施法者 `healShieldMult` 预乘并快照为每心跳治疗量，心跳内不再乘；自然回血恒按倍率 1 处理。
+- **状态刷新与净化**：同 id 状态默认 `replace`（覆盖前先回收旧盾值）；眩晕与霸体用 `extend` 取较长剩余；默认 id 取 `kind`。护盾到期按该状态授予的 `shieldAmount` 从 `shield` 扣减（下限 0）；`invulnerable`/`block` 标记在对应状态全部消失后回落。`cleanseDebuffs` 移除所有可净化 Debuff 与全部 `stun`，`DEAD` 不恢复 `IDLE`。Phase 1 护盾默认共用 `id: 'shield'` 槽位，不叠多条独立 ID 护盾。
+- **霸体与连控 DR**：第 4 次连控同时清空 DR 链、写 `immunityUntilMs = nowMs + 4000` 并挂载 4000ms `unstoppable` 状态；`DEAD`/`invulnerable`/`unstoppable` 期间硬控直接免疫且不调用 `resolveHardCc`、不写 DR 链；霸体到期后重新从 100% 计算。
+- **属性修正时长**：`statMod` 默认按非增益处理（时长不缩放、可净化），仅输入显式 `buff: true` 时享受 `buffDurationMult` 缩放且不可净化。
+
 ## 4. 首批 5 大标准测试职业与 6 技能骨架
 每名英雄拥有固定骨架：**1 普攻 + 1 位移/战术 + 3 核心主动 + 1 质变被动/大招**。每个技能均绑定 AI 意图标签（`intent: BURST | SUSTAIN | CC | GAP_CLOSE | KITE | SHIELD | HEAL | SUMMON | EXECUTE`），供 Utility AI 统一评分。
 

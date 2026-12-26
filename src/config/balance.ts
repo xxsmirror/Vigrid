@@ -147,6 +147,16 @@ export const BALANCE = {
     airbornePassZ: 30,
   },
 
+  /** 动作状态机与资源常量（Slice 3 使用） */
+  action: {
+    /** 默认能量上限 */
+    defaultMaxEnergy: 100,
+    /** 前摇被打断时，该技能进入实际冷却的比例 */
+    interruptCdPenaltyRatio: 0.5,
+    /** 前摇被打断时，扣除能量消耗的比例 */
+    interruptEnergyPenaltyRatio: 0.5,
+  },
+
   /** 召唤物防崩铁律（Slice 4 使用） */
   summon: {
     maxCount: 3,

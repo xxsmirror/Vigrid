@@ -1,7 +1,7 @@
 # HANDOFF.md — arena-wind-tunnel
 
 ## 当前阶段
-Phase 1 · **Slice 2 已完成并封版**（下一切片：Slice 3）
+Phase 1 · **Slice 3 已完成并封版**（下一切片：Slice 4）
 
 ## 已完成切片
 
@@ -37,6 +37,22 @@ Phase 1 · **Slice 2 已完成并封版**（下一切片：Slice 3）
   - `npm test`：36 / 36 通过
   - 零 `Math.random()`、零 `Date.now()`、零 `any`
 
-## 下一切片（Slice 3）
-- 目标：动作状态机（IDLE/MOVE/WINDUP/ACTIVE/RECOVERY/STUNNED/DEAD，前摇可被硬控打断）、韧性与连控递减接入、500ms 心跳与 25s 死斗疲劳。
-- 约束：继续遵守单切片推进，严禁提前实现 Slice 4+（弹道/地面区域/召唤物等战场实体、事件流回放器、技能池、AI 等）。
+### Slice 3：动作状态机、Buff/Debuff 与连控驱动、500ms 心跳与死斗疲劳
+- 完成文件：
+  - `src/types/action.ts`：动作状态枚举、施法上下文、冷却/充能/GCD 槽位、状态效果（限时护盾、DoT、HoT、无敌、格挡、霸体、眩晕、属性修正）与 `ActionUnit`
+  - `src/config/balance.ts`：新增 `action`（`defaultMaxEnergy = 100`、`interruptCdPenaltyRatio = 0.5`、`interruptEnergyPenaltyRatio = 0.5`）
+  - `src/core/status.ts`：`applyStatus`、`tickStatuses`、`applyHardControl`、`cleanseDebuffs`、`stepHeartbeat`
+  - `src/core/action.ts`：`startCast`、`stepActionState`、`interruptCast`
+  - `tests/state-machine.test.ts`：Golden Case C 时间轴、前摇打断、逐 Tick 连控递减与霸体、500ms 心跳与 30s 死斗、净化、护盾到期与 Buff 时长缩放等 13 项
+- 已固化规则（同步写入 `docs/spec.md`）：
+  - 前摇归零 Tick 置 `ACTIVE` 并在该刻扣完整能量/进完整 CD/GCD/消耗充能，下一 Tick 转 `RECOVERY`；打断仅扣 50% 能量与 50% 对齐冷却。
+  - 每 Tick 顺序 `tickStatuses → stepActionState → stepHeartbeat`；心跳仅在 `tick > 0 && tick % 10 === 0` 执行，DoT 走 7 步管线（`isSecondary: true`、可致死）。
+  - 状态刷新/净化/护盾到期清零/霸体与 DR 链约定；HoT 施加时按施法者 `healShieldMult` 预乘快照；Phase 1 护盾共用 `id: 'shield'` 槽位。
+- 验收记录：
+  - `npx tsc --noEmit`：通过
+  - `npm test`：49 / 49 通过
+  - 零 `Math.random()`、零 `Date.now()`、零 `any`
+
+## 下一切片（Slice 4）
+- 目标：战场实体（弹道、地面区域、召唤物防崩铁律、拾取物）与事件流回放器（跑通 Golden Case C 全部）。
+- 约束：继续遵守单切片推进，严禁提前实现 Slice 5+（技能池、AI、千场风洞等）。
