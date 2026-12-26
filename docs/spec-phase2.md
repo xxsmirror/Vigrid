@@ -36,7 +36,7 @@ src/client/
 
 | Slice | 主题 | 核心交付 | 验收标准（DoD） |
 | :--- | :--- | :--- | :--- |
-| **S0** | 工程骨架与门禁 | Vite + React + Tailwind v4 + PixiJS v8 接入；双 `tsconfig`；空目录骨架；边界门禁测试 | `npm test` 106+1 全绿；`npm run dev` 打开空白竞技场页无报错；`npm run build:client` 通过；千场风洞回归正常 |
+| **S0** | 工程骨架与门禁 | Vite + React + Tailwind v4 + PixiJS v8 接入；双 `tsconfig`；空目录骨架；边界门禁测试 | `npm test` 106+1 全绿；`npm run dev` 打开空白竞技场页无报错；`npm run build-client` 通过；千场风洞回归正常 |
 | **S1** | 最小可运行回放器 | `core/engine.ts` 增加 `recordSnapshots`；`BattlePlayer` + `interpolator`；PixiJS 场地/柱子/几何占位小人；React 播放控制条 | 输入 `seed=20260101` 可完整观看 60fps 丝滑回放；同种子重播轨迹像素级一致；关闭快照时千场风洞耗时无回退 |
 | **S2** | 代码打击感底座 | 顿帧（Hitstop）、受击闪白、方向性震屏、分层飘字（暴击/擦伤/护盾/创伤/治疗）、撞墙冲击波与碎石粒子 | 暴击与撞墙能明显感受到“停顿 + 闪白 + 方向后坐力”；飘字不重叠遮挡；顿帧不改变最终战局结果 |
 | **S3** | 程序化小人与动作演出 | 5 职业部件拼装骨架、Shader 动态换色、前摇蓄力/挥砍拉伸（Squash & Stretch）、武器刀光拖尾、位移残影、伪 Z 轴投影与落地烟尘 | 不看文字标签即可凭轮廓、武器与动作区分 5 职业；攻击前摇与命中帧在视觉上严格对齐事件帧 |

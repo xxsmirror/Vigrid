@@ -1,7 +1,7 @@
 # HANDOFF.md — arena-wind-tunnel
 
 ## 当前阶段
-Phase 1 · **Slice 1～7B 全部完成并封版**（里程碑标签：`v1.0.0-wind-tunnel`；下阶段：Phase 2 美术可读表现/多打多与手感调优，见文末遗留备忘）
+Phase 2 · **S0 工程骨架 + S1 最小可运行竞技场回放器已完成并封片**（Phase 1 Slice 1～7B 全部完成并封版，里程碑标签：`v1.0.0-wind-tunnel`；下一切片：Phase 2 S2 代码打击感底座，见文末遗留备忘）
 
 ## 已完成切片
 
@@ -155,6 +155,35 @@ Phase 1 · **Slice 1～7B 全部完成并封版**（里程碑标签：`v1.0.0-wi
   - 盲盒爆冷率：全量非镜像 **24.1%（193/800）**，强弱分明口径同样 24.1% → PASS（贴上限，确定性种子下可复现）
   - 雷达：技能 OP 3 项（`mage_arcane_veil` 63.2%、`priest_benediction` 62.1%、`warrior_charge` 62.3%）、UP 2 项（`mage_blink` 33.7%、`priest_divine_hymn` 36.0%）；性格轴与怪癖 0 OP / 0 UP（胜率 45.4%～53.4%）
   - 极端克制格：因与爆冷率上限数学互斥，保留 7 组方向性天克（P≫A 100%、N≫P 93.8%、A≫W 82.5%、M≫A 78.8%、A≫N 75%、W≫P 72.5%、W≫N 71.3%）
+  - 零 `Math.random()`、零 `Date.now()`、零 `any`
+
+## Phase 2 已完成切片
+
+### S0：工程骨架与门禁
+- Vite 8 + React 19 + Tailwind v4 + PixiJS v8 接入；双 `tsconfig`（core / client）隔离；`src/client/` 空目录骨架；`architecture-boundary.test.ts` 边界门禁。
+- 验收记录：`npm test` 107 / 107 通过（Phase 1 106 + S0 门禁 1）；`npm run dev` 空白竞技场页无报错；千场风洞回归正常。
+
+### S1：最小可运行竞技场回放器
+- 完成文件：
+  - `src/types/snapshot.ts`：`UnitSnapshot`、`ProjectileSnapshot`、`BattleFrameSnapshot`、`BattleReplayResult`（`BattleResult` + 只读 `frames`）
+  - `src/core/engine.ts`：`runBattle` 新增 `recordSnapshots?: boolean`（默认 `false`）；关闭时 `recorder = null` 零分配并返回共享冻结 `EMPTY_FRAMES`；开启时每逻辑帧末记录只读 POJO 快照，包含 `vx/vy`、`facing`、`actionProgress`、`statusIds` 与 dash 激活 `teleported` 标记，并过滤 `despawned` 召唤物
+  - `src/client/playback/interpolator.ts`（纯 TS）：`normalizeAngle` / `lerpAngleShortest` 最短弧角度插值；`interpolateFrames` 线性字段插值、离散字段取 A、`actionProgress` 仅在同状态同技能时插值、`frames[tick+1].teleported === true` 直接跳变、末帧钳位与空/非法输入保护
+  - `src/client/playback/BattlePlayer.ts`（纯 TS）：独立视觉时钟 `visualTimeMs`、播放 / 暂停 / 重播 / `seek` / 倍速 `0.5x/1x/2x/4x`、事件游标按 `timeMs` 单次派发、状态变更订阅（常规 `advance` 不触发订阅）
+  - `src/client/stage/ArenaApp.ts`：PixiJS v8 `Application` 生命周期与 StrictMode 防泄漏（局部实例 `await init` 后若已 `destroyed` 立即销毁且不挂载 canvas；`destroy` 幂等）、`ResizeObserver` 响应式缩放、ticker 独占逐帧采样渲染；最小视觉占位（边界 + 网格 + 石柱 + 阵营色圆形小人 + 朝向线 + 头顶血条 + 投射物 + 死亡变暗）
+  - `src/client/ui/PlaybackControls.tsx`、`src/client/App.tsx`：React 低频控制条（播放/暂停、重播、倍速、进度条拖拽、时间显示）；`App.tsx` 以 `seed=20260101` 生成 WARRIOR vs MAGE 回放，进度 100ms 节流同步，结束显示胜负徽章
+  - `tests/architecture-boundary.test.ts`：新增播放层门禁（`src/client/playback/**` 禁止 `react` / `react-dom` / `pixi.js` / `howler`）
+  - `tests/replay-snapshot.test.ts`（17 项）：快照开关零分配与引用共享、开关不影响 `seed=20260101` 战果/事件流、逐帧 POJO 结构、dash 瞬移标记（`windup=0` 与 `windup=100` 两条路径）、插值器全场景、BattlePlayer 状态机与 60fps 回放确定性
+  - `package.json`：冒号脚本名改为连字符（`build-client` / `typecheck-core` / `typecheck-client`），规避 npm 8 Windows 冒号脚本名临时文件非法错误；`docs/spec-phase2.md` 同步命令名
+- 已固化规则：
+  - 快照开关默认关闭且零分配；`teleported` 语义为产生该帧的 tick 内发生 dash 技能激活，插值区间 `[tick-1, tick)` 直接采用该帧状态不插值。
+  - 播放层纯 TS 禁依赖 React / PixiJS / 音频库；60fps 逐帧推进只走 PixiJS `app.ticker`，React 只保留低频控制状态。
+  - 禁改战斗数值 / AI / 技能 / 伤害 / 物理与 `src/sim/**`、`src/cli/**`；风洞行为保持原样。
+- 验收记录：
+  - `npm run typecheck`：core + client 双 `tsconfig` 通过（零 `any`，`core/` 零 DOM 污染）
+  - `npm test`：**125 / 125 全绿**（Phase 1 106 + S0 1 + S1 18：`replay-snapshot.test.ts` 17 + 播放层边界门禁 1）
+  - 千场风洞回归：`npm run sim -- --no-out --no-json` 耗时 **3,792.3 ms（3.79s）**，对比 Phase 1 基线 4,163.7 ms 无回退
+  - `npm run build-client`：通过，产出 `dist/client/`（783 modules，`index.html` + `assets/`）
+  - 浏览器运行态实测 7/7 通过：`seed=20260101` WARRIOR vs MAGE 约 **11.80s** 自动播完（`MAGE 胜 · 击倒`）；StrictMode 下 `canvas` 恒为 1；暂停/播放/0.5x/1x/2x/4x/拖拽/重播均正常；Console 无 error/warn
   - 零 `Math.random()`、零 `Date.now()`、零 `any`
 
 ## 遗留调参备忘（留待 Phase 2 结合画面手感与多打多一并调整）

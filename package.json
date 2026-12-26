@@ -6,9 +6,9 @@
   "main": "index.js",
   "scripts": {
     "dev": "vite",
-    "build:client": "tsc -p tsconfig.client.json && vite build",
-    "typecheck:core": "tsc -p tsconfig.core.json",
-    "typecheck:client": "tsc -p tsconfig.client.json",
+    "build-client": "tsc -p tsconfig.client.json && vite build",
+    "typecheck-core": "tsc -p tsconfig.core.json",
+    "typecheck-client": "tsc -p tsconfig.client.json",
     "typecheck": "tsc -p tsconfig.core.json && tsc -p tsconfig.client.json",
     "test": "vitest run",
     "sim": "tsx src/cli/wind-tunnel.ts",
