@@ -176,13 +176,25 @@ export const VFX_CONFIG = {
     },
   } satisfies Record<ImpactTier, ImpactProfile>,
 
-  /** 分层飘字：字号 / 配色 / 弹出回弹 / 防重叠错位 / 同屏上限。 */
+  /** 分层飘字：字号 / 配色 / 弹出回弹 / 分类分区 / 同屏上限。 */
   floatingText: {
-    /** 同一单位连续跳字的判定窗口（ms）与错位层数（横向左右 + 纵向抬升）。 */
+    /** 同一单位同类飘字连续跳字的判定窗口（ms）与错位层数（横向左右 + 纵向抬升）。 */
     laneStepMs: 200,
     laneCount: 4,
     laneOffsetX: 14,
     laneOffsetY: 16,
+    /**
+     * 按类别固定分区（相对头顶锚点），保证同帧「伤害 + 创伤/护盾/治疗」互不叠压：
+     * 主伤害居中、创伤偏右上、护盾吸收偏左上、治疗偏上方。
+     */
+    zones: {
+      normal: { x: 0, y: 0 },
+      crit: { x: 0, y: 0 },
+      graze: { x: 0, y: 10 },
+      shield: { x: -34, y: -14 },
+      trauma: { x: 34, y: -14 },
+      heal: { x: 0, y: -26 },
+    } satisfies Record<FloatingTextKind, { readonly x: number; readonly y: number }>,
     /** 同屏最大活跃飘字数量（超出时淘汰最旧，防止对象堆积）。 */
     maxActive: 48,
     /** 生命末尾淡出占比。 */
@@ -297,5 +309,93 @@ export const VFX_CONFIG = {
     ringShieldColor: 0x67e8f9,
     ringWallColor: 0xd6d3d1,
     ringDeathColor: 0xfda4af,
+  },
+
+  /** 巨型新月刀光（CAST_ACTIVATE 触发的挥砍演出，按职业主题色染色）。 */
+  slashArc: {
+    /** 基础显示边长（px，约为英雄身高 42px 的 2~2.5 倍；召唤物减半）。 */
+    baseSizePx: 100,
+    summonSizePx: 60,
+    /** 存活时长（ms，按真实帧间隔衰减，顿帧期间照常播放）。 */
+    lifetimeMs: 240,
+    /** 起始 / 结束缩放（甩出瞬间略小，随后张开）。 */
+    startScale: 0.74,
+    endScale: 1.14,
+    /** 刀光锚点相对施法者脚底的垂直抬升（px）。 */
+    offsetY: 22,
+    /** 挥砍角相对精确朝向的确定性抖动（弧度，避免每次完全同姿）。 */
+    angleJitterRad: 0.12,
+    /** 同屏最大刀光数量（超出淘汰最旧）。 */
+    maxActive: 16,
+  },
+
+  /** 暴击 / 重击 / 远程施法与命中叠加的十字星芒（短促爆闪）。 */
+  crossStar: {
+    critLifetimeMs: 90,
+    heavyLifetimeMs: 60,
+    critSizePx: 64,
+    heavySizePx: 44,
+    /** 远程施法（法杖前推/抬举发光）触发的施法闪光。 */
+    castLifetimeMs: 75,
+    castSizePx: 34,
+    /** 远程能量弹命中的白色星芒（替代新月刀光）。 */
+    rangedHitLifetimeMs: 70,
+    rangedHitSizePx: 38,
+    color: 0xffffff,
+    /** 相对命中点向上抬升（贴近角色躯干中心）。 */
+    offsetY: 20,
+    /** 施法闪光相对施法者前推的距离（px）。 */
+    castForwardPx: 22,
+    startScale: 0.55,
+    peakScale: 1.15,
+    maxActive: 16,
+  },
+
+  /** 位移残影（teleported 瞬移 / 高速冲刺时沿路径留下的半透明像素残影）。 */
+  afterimage: {
+    /** teleported 帧沿路径留下的残影数量（3~5 个）。 */
+    teleportCount: 4,
+    teleportLifetimeMs: 380,
+    /** 残影最大不透明度。 */
+    maxAlpha: 0.55,
+    /** 高速位移触发阈值（px/s）与每段残影间隔位移（px）。 */
+    speedThresholdPxPerSec: 280,
+    speedStepPx: 26,
+    speedLifetimeMs: 230,
+    /** 同屏 / 单单位最大残影数。 */
+    maxActive: 48,
+    maxPerUnit: 5,
+    /** 残影相对本体显示尺寸的缩放（略小以形成拖影层次）。 */
+    scale: 0.92,
+  },
+
+  /** 伪 Z 轴地面椭圆阴影（随 z 升高缩小变淡）。 */
+  groundShadow: {
+    maxHeightPx: 150,
+    minScale: 0.55,
+    baseAlpha: 0.4,
+    minAlpha: 0.14,
+    heroRadiusX: 21,
+    heroRadiusY: 8,
+    summonRadiusX: 13,
+    summonRadiusY: 5.5,
+  },
+
+  /** 落地烟尘（prevZ > 0 && z === 0 落点触发一圈横向扩散粒子）。 */
+  landingDust: {
+    count: 10,
+    speedMinPxPerSec: 55,
+    speedMaxPxPerSec: 135,
+    lifeMinMs: 220,
+    lifeMaxMs: 380,
+    sizeMinPx: 3,
+    sizeMaxPx: 7,
+    dragPerSec: 3.4,
+    /** 纵向相对横向的压扁系数（地面透视椭圆感）。 */
+    horizontalFlatten: 0.38,
+    colors: [0xcbc4ba, 0xa8a29a, 0xe0d9cc],
+    maxActive: 96,
+    /** 落点向下偏移（贴地烟尘在脚底下方）。 */
+    offsetY: 3,
   },
 } as const;

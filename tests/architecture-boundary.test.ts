@@ -37,6 +37,23 @@ const PLAYBACK_FORBIDDEN_IMPORTS: readonly BoundaryRule[] = [
   { label: 'howler', matches: (s) => s === 'howler' || s.startsWith('howler/') },
 ];
 
+/** 纯逻辑模块（骨架运动学 / 资产清单 / 特效数据）：零 PixiJS / React / 音频依赖。 */
+const PURE_CLIENT_MODULE_FILES: readonly string[] = [
+  'src/client/stage/rig/rigKinematics.ts',
+  'src/client/stage/rig/facingFlip.ts',
+  'src/client/stage/rig/rigMount.ts',
+  'src/client/stage/assets/archetypeTheme.ts',
+  'src/client/stage/assets/arenaLayout.ts',
+  'src/client/stage/assets/assetManifest.ts',
+  'src/client/stage/assets/assetFallback.ts',
+  'src/client/stage/assets/placeholderSpec.ts',
+  'src/client/stage/vfx/slashArc.ts',
+  'src/client/stage/vfx/crossStar.ts',
+  'src/client/stage/vfx/afterimage.ts',
+  'src/client/stage/vfx/landingDust.ts',
+  'src/client/stage/vfx/projectileView.ts',
+];
+
 function collectSourceFiles(dir: string): string[] {
   const absolute = join(ROOT, dir);
   const files: string[] = [];
@@ -70,28 +87,37 @@ function extractImportSpecifiers(source: string): string[] {
   return specifiers;
 }
 
-function scanImports(
-  dirs: readonly string[],
+function scanFiles(
+  files: readonly string[],
   rules: readonly BoundaryRule[],
 ): string[] {
   const violations: string[] = [];
 
-  for (const dir of dirs) {
-    for (const file of collectSourceFiles(dir)) {
-      const source = readFileSync(file, 'utf8');
-      const relPath = relative(ROOT, file).split(sep).join('/');
+  for (const file of files) {
+    const source = readFileSync(file, 'utf8');
+    const relPath = relative(ROOT, file).split(sep).join('/');
 
-      for (const specifier of extractImportSpecifiers(source)) {
-        for (const rule of rules) {
-          if (rule.matches(specifier)) {
-            violations.push(`${relPath} imports "${specifier}" (forbidden: ${rule.label})`);
-          }
+    for (const specifier of extractImportSpecifiers(source)) {
+      for (const rule of rules) {
+        if (rule.matches(specifier)) {
+          violations.push(`${relPath} imports "${specifier}" (forbidden: ${rule.label})`);
         }
       }
     }
   }
 
   return violations;
+}
+
+function scanImports(
+  dirs: readonly string[],
+  rules: readonly BoundaryRule[],
+): string[] {
+  const files: string[] = [];
+  for (const dir of dirs) {
+    files.push(...collectSourceFiles(dir));
+  }
+  return scanFiles(files, rules);
 }
 
 describe('architecture boundary', () => {
@@ -109,5 +135,10 @@ describe('architecture boundary', () => {
     );
 
     expect(playbackViolations).toEqual([]);
+  });
+
+  it('keeps rig kinematics, asset specs and vfx systems free of PixiJS, React and audio', () => {
+    const files = PURE_CLIENT_MODULE_FILES.map((path) => join(ROOT, path));
+    expect(scanFiles(files, PLAYBACK_FORBIDDEN_IMPORTS)).toEqual([]);
   });
 });

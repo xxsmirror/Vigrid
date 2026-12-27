@@ -84,9 +84,15 @@ export function laneOffsetPx(lane: number): { x: number; y: number } {
   };
 }
 
+/** 按飘字类别返回固定分区偏移（主伤害居中 / 创伤右上 / 护盾左上 / 治疗上方）。 */
+export function floatingTextZonePx(kind: FloatingTextKind): { x: number; y: number } {
+  return VFX_CONFIG.floatingText.zones[kind];
+}
+
 /**
  * 分层飘字纯逻辑（零 PixiJS 依赖）。
- * - 同单位短时间连续跳字自动错位（横向左右 + 纵向抬升），窗口过后复位；
+ * - 先按飘字类别落到固定分区，避免同帧「伤害 + 创伤/护盾」互相叠压；
+ * - 同一锚点、同一类别短时间连续跳字再做递增错位（横向左右 + 纵向抬升），窗口过后复位；
  * - 同屏活跃数量受 maxActive 限制，超出淘汰最旧；
  * - 生命周期结束/重置时立刻清理，防止对象堆积与内存泄漏。
  */
@@ -96,10 +102,11 @@ export class FloatingTextModel {
   private nextId = 1;
   private clockMs = 0;
 
-  /** 生成一条飘字；同锚点短时间内连续生成自动错位。 */
+  /** 生成一条飘字；按类别分区，同锚点同类短时间内连续生成自动错位。 */
   spawn(spawn: FloatingTextSpawn): FloatingTextItem {
     const style = VFX_CONFIG.floatingText.styles[spawn.kind];
-    const lane = this.assignLane(spawn.anchorId);
+    const zone = floatingTextZonePx(spawn.kind);
+    const lane = this.assignLane(spawn.anchorId, spawn.kind);
     const offset = laneOffsetPx(lane);
 
     while (this.itemsList.length >= VFX_CONFIG.floatingText.maxActive) {
@@ -111,8 +118,8 @@ export class FloatingTextModel {
       anchorId: spawn.anchorId,
       kind: spawn.kind,
       text: spawn.text,
-      x: spawn.x + offset.x,
-      y: spawn.y + offset.y,
+      x: spawn.x + zone.x + offset.x,
+      y: spawn.y + zone.y + offset.y,
       ageMs: 0,
       lifetimeMs: style.lifetimeMs,
       alpha: computeTextAlpha(spawn.kind, 0),
@@ -165,11 +172,13 @@ export class FloatingTextModel {
     this.clockMs = 0;
   }
 
-  private assignLane(anchorId: string): number {
+  private assignLane(anchorId: string, kind: FloatingTextKind): number {
     const config = VFX_CONFIG.floatingText;
-    const state = this.lanes.get(anchorId);
+    // 分区独立计 lane：同帧不同类别互不挤占错位序列。
+    const key = `${anchorId}\u0000${kind}`;
+    const state = this.lanes.get(key);
     if (!state || this.clockMs - state.lastSpawnMs > config.laneStepMs) {
-      this.lanes.set(anchorId, { lastSpawnMs: this.clockMs, lane: 0 });
+      this.lanes.set(key, { lastSpawnMs: this.clockMs, lane: 0 });
       return 0;
     }
     const lane = (state.lane + 1) % config.laneCount;

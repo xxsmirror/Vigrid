@@ -1,28 +1,38 @@
-import { Application, Container, Graphics, type Ticker } from 'pixi.js';
+import { Application, Container, Graphics, Sprite, type Ticker, type Texture } from 'pixi.js';
 import { BALANCE } from '../../config/balance';
 import type { ArenaConfig } from '../../types/spatial';
 import type {
   InterpolatedFrame,
   InterpolatedUnit,
 } from '../playback/interpolator';
+import {
+  computeFloorCoverLayout,
+  computePillarDiameter,
+  PILLAR_ANCHOR_Y,
+} from './assets/arenaLayout';
+import { AssetRegistry } from './assets/assetLoader';
+import {
+  getArenaFloorEntry,
+  getArenaPillarEntry,
+  getUnitBodyEntry,
+  getUnitWeaponEntry,
+} from './assets/assetManifest';
+import { UnitRig } from './rig/UnitRig';
 import type { HitFeelDirector } from './vfx/hitFeelDirector';
+import {
+  computeProjectileScale,
+  resolveProjectileRotation,
+  resolveProjectileTint,
+} from './vfx/projectileView';
 import { VfxLayer } from './vfx/VfxLayer';
 
 const BACKGROUND_COLOR = 0x09090b;
-const FLOOR_COLOR = 0x111116;
-const FLOOR_GRID_COLOR = 0x23232b;
-const BOUNDARY_COLOR = 0x52525b;
-const PILLAR_COLOR = 0x27272a;
-const PILLAR_EDGE_COLOR = 0x71717a;
-const DEAD_ALPHA = 0.25;
-const HP_BACK_COLOR = 0x18181b;
-const HP_FILL_COLOR = 0x4ade80;
-const HP_SHIELD_COLOR = 0xe4e4e7;
+const FLOOR_FALLBACK_COLOR = 0x3b352f;
+const BOUNDARY_COLOR = 0x1c1917;
+const BOUNDARY_HIGHLIGHT_COLOR = 0x8a7a5c;
 const PROJECTILE_FALLBACK_COLOR = 0xfde047;
 const MAX_FRAME_DELTA_MS = 100;
 const STAGE_PADDING = 24;
-const HP_BAR_OFFSET = 14;
-const FLOOR_GRID_STEP = 100;
 const SUMMON_ARCHETYPE_ID = 'SUMMON';
 
 const TEAM_COLORS: ReadonlyMap<string, number> = new Map([
@@ -48,27 +58,6 @@ export interface ArenaAppOptions {
   readonly sample: (deltaMs: number) => InterpolatedFrame | null;
 }
 
-interface UnitView {
-  readonly root: Container;
-  readonly body: Graphics;
-  /** 受击闪白白色覆盖层（预创建，仅改 alpha/visible）。 */
-  readonly flash: Graphics;
-  readonly hpBar: Graphics;
-  readonly radius: number;
-  readonly barWidth: number;
-  readonly barHeight: number;
-  lastHp: number;
-  lastMaxHp: number;
-  lastShield: number;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
-  if (value < min) return min;
-  if (value > max) return max;
-  return value;
-}
-
 function resolveTeamColor(teamId: string): number {
   const preset = TEAM_COLORS.get(teamId);
   if (preset !== undefined) return preset;
@@ -82,149 +71,41 @@ function resolveTeamColor(teamId: string): number {
   );
 }
 
-function unitRadiusOf(unit: InterpolatedUnit): number {
-  return unit.archetypeId === SUMMON_ARCHETYPE_ID
-    ? BALANCE.spatial.summonRadius
-    : BALANCE.spatial.heroRadius;
-}
-
-function createUnitView(unit: InterpolatedUnit): UnitView {
-  const radius = unitRadiusOf(unit);
-  const isSummon = unit.archetypeId === SUMMON_ARCHETYPE_ID;
-  const color = resolveTeamColor(unit.teamId);
-
-  const root = new Container();
-  const body = new Graphics();
-  // 脚底暗圈 → 阵营本体 → 描边 → 朝向指示线（沿本地 +x）。
-  body.circle(0, 0, radius + 4).fill({ color: 0x000000, alpha: 0.35 });
-  body.circle(0, 0, radius).fill({ color });
-  body.circle(0, 0, radius).stroke({ width: 2, color: 0xffffff, alpha: 0.35 });
-  body
-    .moveTo(radius * 0.35, 0)
-    .lineTo(radius + 8, 0)
-    .stroke({ width: 3, color: 0xffffff, alpha: 0.85 });
-  root.addChild(body);
-
-  // 受击闪白：预建白色覆盖层，逐帧只改 alpha/visible，避免每帧新建滤镜或对象。
-  const flash = new Graphics();
-  flash.circle(0, 0, radius + 3).fill({ color: 0xffffff, alpha: 1 });
-  flash.visible = false;
-  flash.alpha = 0;
-  root.addChild(flash);
-
-  const hpBar = new Graphics();
-  root.addChild(hpBar);
-
-  return {
-    root,
-    body,
-    flash,
-    hpBar,
-    radius,
-    barWidth: isSummon ? 20 : 34,
-    barHeight: isSummon ? 3 : 5,
-    lastHp: Number.NaN,
-    lastMaxHp: Number.NaN,
-    lastShield: Number.NaN,
-  };
-}
-
-function drawHpBar(view: UnitView, hp: number, maxHp: number, shield: number): void {
-  const g = view.hpBar;
-  const width = view.barWidth;
-  const height = view.barHeight;
-  const x = -width / 2;
-  const y = -(view.radius + HP_BAR_OFFSET);
-
-  g.clear();
-  g.rect(x - 1, y - 1, width + 2, height + 2).fill({
-    color: HP_BACK_COLOR,
-    alpha: 0.9,
-  });
-
-  const hpRatio = maxHp > 0 ? clamp(hp / maxHp, 0, 1) : 0;
-  if (hpRatio > 0) {
-    g.rect(x, y, width * hpRatio, height).fill({ color: HP_FILL_COLOR });
-  }
-
-  const shieldRatio = maxHp > 0 ? clamp(shield / maxHp, 0, 1) : 0;
-  if (shieldRatio > 0) {
-    g.rect(x, y - 4, width * shieldRatio, 2).fill({
-      color: HP_SHIELD_COLOR,
-      alpha: 0.9,
-    });
-  }
-}
-
-function syncUnitView(
-  view: UnitView,
-  unit: InterpolatedUnit,
-  flashStrength: number,
-): void {
-  const dead = unit.actionState === 'dead' || unit.hp <= 0;
-  view.root.position.set(unit.x, unit.y - unit.z);
-  view.body.rotation = unit.facing;
-  view.root.alpha = dead ? DEAD_ALPHA : 1;
-  view.hpBar.visible = !dead;
-
-  if (dead || !(flashStrength > 0.001)) {
-    if (view.flash.visible) {
-      view.flash.visible = false;
-      view.flash.alpha = 0;
-    }
-  } else {
-    view.flash.visible = true;
-    view.flash.alpha = Math.min(1, flashStrength);
-  }
-  if (dead) return;
-
-  if (
-    view.lastHp !== unit.hp ||
-    view.lastMaxHp !== unit.maxHp ||
-    view.lastShield !== unit.shield
-  ) {
-    drawHpBar(view, unit.hp, unit.maxHp, unit.shield);
-    view.lastHp = unit.hp;
-    view.lastMaxHp = unit.maxHp;
-    view.lastShield = unit.shield;
-  }
-}
-
-function createProjectileView(radius: number, color: number): Graphics {
-  const g = new Graphics();
-  const safeRadius = Math.max(2, radius);
-  g.circle(0, 0, safeRadius).fill({ color });
-  g.circle(0, 0, safeRadius).stroke({
-    width: 1,
-    color: 0xffffff,
-    alpha: 0.5,
-  });
-  return g;
+function createNearestSprite(texture: Texture): Sprite {
+  const sprite = new Sprite(texture);
+  sprite.eventMode = 'none';
+  return sprite;
 }
 
 /**
- * PixiJS v8 最小竞技场渲染宿主。
- * - 静态层：场地面、网格、边界、启用中的石柱；
- * - 动态层：圆形占位小人（阵营配色 + 朝向线 + 头顶血条/护盾条）与弹道圆点；
+ * PixiJS v8 竞技场渲染宿主。
+ * - 静态层：热插拔像素底图（缺失自动降级程序占位）+ 边界与石柱；
+ * - 动态层：二段式像素骨架 UnitRig（身体 + 独立武器 + 地面阴影 + 阵营光环）与弹道；
+ * - 特效层：落地烟尘（角色层之下）与刀光 / 星芒 / 残影 / 粒子 / 飘字（角色层之上）；
  * - 逐帧更新只在本类 ticker 回调内完成，不触碰 React 状态。
  */
 export class ArenaApp {
   private readonly options: ArenaAppOptions;
+  private readonly assets = new AssetRegistry();
+
   private app: Application | null = null;
   private world: Container | null = null;
   private unitLayer: Container | null = null;
   private projectileLayer: Container | null = null;
   private vfxLayer: VfxLayer | null = null;
   private resizeObserver: ResizeObserver | null = null;
+
+  private readonly arenaSprites: Sprite[] = [];
   private worldBaseX = 0;
   private worldBaseY = 0;
   private worldScale = 1;
 
-  private readonly unitViews = new Map<string, UnitView>();
-  private readonly projectileViews = new Map<string, Graphics>();
-  private readonly teamByUnitId = new Map<string, string>();
+  private readonly unitRigs = new Map<string, UnitRig>();
+  private readonly projectileViews = new Map<string, Sprite>();
+  private readonly archetypeByUnitId = new Map<string, string>();
   private readonly liveIds = new Set<string>();
 
+  private visualClockMs = 0;
   private initStarted = false;
   private initialized = false;
   private destroyed = false;
@@ -239,40 +120,52 @@ export class ArenaApp {
 
     const host = this.options.container;
     const size = this.measureHost(host);
+    const assets = this.assets;
     const app = new Application();
-    await app.init({
-      width: size.width,
-      height: size.height,
-      background: BACKGROUND_COLOR,
-      antialias: true,
-      autoDensity: true,
-      resolution: Math.min(2, Math.max(1, window.devicePixelRatio || 1)),
-      preference: 'webgl',
-    });
+    await Promise.all([
+      app.init({
+        width: size.width,
+        height: size.height,
+        background: BACKGROUND_COLOR,
+        // 像素风必须关闭抗锯齿，配合 nearest 采样保持硬边。
+        antialias: false,
+        autoDensity: true,
+        resolution: Math.min(2, Math.max(1, window.devicePixelRatio || 1)),
+        preference: 'webgl',
+      }),
+      assets.loadAll(),
+    ]);
 
     if (this.destroyed) {
       // React StrictMode 双挂载：init 完成前组件已卸载，立刻销毁局部实例，
       // 不挂载 Canvas，避免残留双 Canvas 或泄漏 WebGL 上下文。
+      assets.destroy();
       app.destroy(
         { removeView: true },
-        { children: true, texture: true, textureSource: true, context: true },
+        { children: true, texture: false, textureSource: false, context: true },
       );
       return;
     }
 
     const canvas = app.canvas as HTMLCanvasElement;
     canvas.style.display = 'block';
+    canvas.style.imageRendering = 'pixelated';
     host.appendChild(canvas);
 
     const world = new Container();
     const groundLayer = new Container();
     const projectileLayer = new Container();
     const unitLayer = new Container();
-    const vfxLayer = new VfxLayer();
+    const vfxLayer = new VfxLayer({
+      slashArc: assets.getSlashArcTexture(),
+      hitStar: assets.getHitStarTexture(),
+      getBodyTexture: (archetypeId) => assets.getBodyTexture(archetypeId),
+    });
     this.drawArena(groundLayer);
-    // 世界分层：地面/石柱 → 弹道 → 角色 → 特效与飘字（世界坐标，随缩放）。
+    // 世界分层：地面/石柱 → 落地烟尘 → 弹道 → 角色骨架 → 刀光/残影/粒子/飘字。
     world.addChild(
       groundLayer,
+      vfxLayer.groundContainer,
       projectileLayer,
       unitLayer,
       vfxLayer.container,
@@ -295,7 +188,28 @@ export class ArenaApp {
     this.initialized = true;
   }
 
-  /** 幂等销毁：断开观察者、移除 ticker、释放 stage 子对象与 WebGL 上下文。 */
+  /** seek / replay 静默清场：移除全部角色骨架与弹道，重置动作相位与视觉时钟。 */
+  resetStage(): void {
+    for (const [, rig] of this.unitRigs) {
+      if (this.unitLayer && rig.root.parent === this.unitLayer) {
+        this.unitLayer.removeChild(rig.root);
+      }
+      rig.destroy();
+    }
+    this.unitRigs.clear();
+    for (const [, view] of this.projectileViews) {
+      if (this.projectileLayer && view.parent === this.projectileLayer) {
+        this.projectileLayer.removeChild(view);
+      }
+      view.destroy({ context: true });
+    }
+    this.projectileViews.clear();
+    this.archetypeByUnitId.clear();
+    this.liveIds.clear();
+    this.visualClockMs = 0;
+  }
+
+  /** 幂等销毁：断开观察者、移除 ticker、释放骨架/特效与自有资产纹理与 WebGL 上下文。 */
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
@@ -305,19 +219,33 @@ export class ArenaApp {
     this.resizeObserver = null;
     observer?.disconnect();
 
-    this.unitViews.clear();
+    for (const [, rig] of this.unitRigs) rig.destroy();
+    this.unitRigs.clear();
+    for (const [, view] of this.projectileViews) view.destroy({ context: true });
     this.projectileViews.clear();
-    this.teamByUnitId.clear();
+    this.archetypeByUnitId.clear();
     this.liveIds.clear();
 
     const vfxLayer = this.vfxLayer;
     this.vfxLayer = null;
     if (vfxLayer) {
-      if (this.world && vfxLayer.container.parent === this.world) {
-        this.world.removeChild(vfxLayer.container);
+      if (this.world) {
+        if (vfxLayer.groundContainer.parent === this.world) {
+          this.world.removeChild(vfxLayer.groundContainer);
+        }
+        if (vfxLayer.container.parent === this.world) {
+          this.world.removeChild(vfxLayer.container);
+        }
       }
       vfxLayer.destroy();
     }
+
+    for (const sprite of this.arenaSprites) {
+      sprite.destroy({ texture: false, textureSource: false });
+    }
+    this.arenaSprites.length = 0;
+    // 共享纹理统一由 AssetRegistry 销毁（Sprite 均以 texture:false 释放）。
+    this.assets.destroy();
 
     const app = this.app;
     this.app = null;
@@ -330,7 +258,7 @@ export class ArenaApp {
     app.ticker.stop();
     app.destroy(
       { removeView: true },
-      { children: true, texture: true, textureSource: true, context: true },
+      { children: true, texture: false, textureSource: false, context: true },
     );
   }
 
@@ -341,6 +269,7 @@ export class ArenaApp {
       Number.isFinite(rawDelta) && rawDelta > 0
         ? Math.min(MAX_FRAME_DELTA_MS, rawDelta)
         : 0;
+    this.visualClockMs += deltaMs;
     // 即使暂停也采样当前帧，保证拖拽进度条/重播后画面立即刷新。
     const frame = this.options.sample(deltaMs);
     if (frame) this.renderFrame(frame);
@@ -398,38 +327,92 @@ export class ArenaApp {
     );
   }
 
+  /** 地面：暖灰石砖星盘像素底图（nearest）+ 边界描边 + 石柱像素贴图。 */
   private drawArena(layer: Container): void {
     const arena = this.options.arena;
-    const g = new Graphics();
 
-    g.rect(0, 0, arena.width, arena.height).fill({ color: FLOOR_COLOR });
-
-    for (let x = FLOOR_GRID_STEP; x < arena.width; x += FLOOR_GRID_STEP) {
-      g.moveTo(x, 0).lineTo(x, arena.height);
+      const floorTexture = this.assets.getArenaFloorTexture();
+      if (floorTexture) {
+        // cover：等比缩放后居中裁切到竞技场矩形，避免星盘被非等比拉伸成椭圆。
+        const floor = createNearestSprite(floorTexture);
+        const cover = computeFloorCoverLayout(
+          arena.width,
+          arena.height,
+          floorTexture.width,
+          floorTexture.height,
+        );
+        floor.scale.set(cover.scale);
+        floor.position.set(cover.offsetX, cover.offsetY);
+        const floorMask = new Graphics();
+      floorMask
+        .rect(0, 0, arena.width, arena.height)
+        .fill({ color: 0xffffff });
+      layer.addChild(floorMask);
+      floor.mask = floorMask;
+      layer.addChild(floor);
+      this.arenaSprites.push(floor);
+    } else {
+      const fallback = new Graphics();
+      fallback.rect(0, 0, arena.width, arena.height).fill({
+        color: FLOOR_FALLBACK_COLOR,
+      });
+      layer.addChild(fallback);
     }
-    for (let y = FLOOR_GRID_STEP; y < arena.height; y += FLOOR_GRID_STEP) {
-      g.moveTo(0, y).lineTo(arena.width, y);
-    }
-    g.stroke({ width: 1, color: FLOOR_GRID_COLOR, alpha: 0.6 });
 
-    g.rect(0, 0, arena.width, arena.height).stroke({
-      width: 2,
-      color: BOUNDARY_COLOR,
-      alpha: 1,
-    });
+    // 边界暗描边 + 暗金内描边，压住像素底图边缘。
+    const border = new Graphics();
+    border
+      .rect(0, 0, arena.width, arena.height)
+      .stroke({ width: 4, color: BOUNDARY_COLOR, alpha: 1 });
+    border
+      .rect(2, 2, arena.width - 4, arena.height - 4)
+      .stroke({ width: 1, color: BOUNDARY_HIGHLIGHT_COLOR, alpha: 0.55 });
+    layer.addChild(border);
 
     if (arena.pillarsEnabled) {
+      const pillarTexture = this.assets.getArenaPillarTexture();
       for (const pillar of arena.pillars) {
-        g.circle(pillar.x, pillar.y, pillar.radius).fill({ color: PILLAR_COLOR });
-        g.circle(pillar.x, pillar.y, pillar.radius).stroke({
-          width: 2,
-          color: PILLAR_EDGE_COLOR,
-          alpha: 1,
-        });
+        if (pillarTexture) {
+          const sprite = createNearestSprite(pillarTexture);
+          // 底部中心锚点对齐物理碰撞圆心，3/4 俯视角石柱立面自然立于碰撞圆上。
+          sprite.anchor.set(0.5, PILLAR_ANCHOR_Y);
+          sprite.position.set(pillar.x, pillar.y);
+          const diameter = computePillarDiameter(pillar.radius);
+          sprite.width = diameter;
+          sprite.height = diameter;
+          layer.addChild(sprite);
+          this.arenaSprites.push(sprite);
+        } else {
+          const fallback = new Graphics();
+          fallback
+            .circle(pillar.x, pillar.y, pillar.radius)
+            .fill({ color: 0x57534e });
+          layer.addChild(fallback);
+        }
       }
     }
+  }
 
-    layer.addChild(g);
+  private createRig(unit: InterpolatedUnit): UnitRig | null {
+    const bodyTexture = this.assets.getBodyTexture(unit.archetypeId);
+    if (!bodyTexture) return null;
+    const isSummon = unit.archetypeId === SUMMON_ARCHETYPE_ID;
+    const bodyEntry = getUnitBodyEntry(unit.archetypeId);
+    const weaponTexture = this.assets.getWeaponTexture(unit.archetypeId);
+    const weaponEntry = getUnitWeaponEntry(unit.archetypeId);
+
+    const rig = new UnitRig({
+      archetypeId: unit.archetypeId,
+      bodyTexture,
+      weaponTexture,
+      bodyWidth: bodyEntry.displayWidth,
+      bodyHeight: bodyEntry.displayHeight,
+      weaponWidth: weaponEntry ? weaponEntry.displayWidth : 0,
+      weaponHeight: weaponEntry ? weaponEntry.displayHeight : 0,
+      teamColor: resolveTeamColor(unit.teamId),
+      isSummon,
+    });
+    return rig;
   }
 
   private renderFrame(frame: InterpolatedFrame): void {
@@ -437,58 +420,63 @@ export class ArenaApp {
     const projectileLayer = this.projectileLayer;
     if (!unitLayer || !projectileLayer) return;
 
-    const teamByUnitId = this.teamByUnitId;
+    const archetypeByUnitId = this.archetypeByUnitId;
     for (const unit of frame.units) {
-      teamByUnitId.set(unit.id, unit.teamId);
+      archetypeByUnitId.set(unit.id, unit.archetypeId);
     }
 
     const live = this.liveIds;
 
-    // 单位层
+    // 单位层（二段式像素骨架）
     live.clear();
     for (const unit of frame.units) {
       live.add(unit.id);
-      let view = this.unitViews.get(unit.id);
-      if (!view) {
-        view = createUnitView(unit);
-        this.unitViews.set(unit.id, view);
-        unitLayer.addChild(view.root);
+      let rig = this.unitRigs.get(unit.id);
+      if (!rig) {
+        const created = this.createRig(unit);
+        if (!created) continue;
+        rig = created;
+        this.unitRigs.set(unit.id, rig);
+        unitLayer.addChild(rig.root);
       }
-      syncUnitView(view, unit, this.options.vfx.getFlashStrength(unit.id));
+      rig.update(
+        unit,
+        this.visualClockMs,
+        this.options.vfx.getFlashStrength(unit.id),
+      );
     }
-    for (const [id, view] of this.unitViews) {
+    for (const [id, rig] of this.unitRigs) {
       if (live.has(id)) continue;
-      unitLayer.removeChild(view.root);
-      view.root.destroy({
-        children: true,
-        texture: true,
-        textureSource: true,
-        context: true,
-      });
-      this.unitViews.delete(id);
+      unitLayer.removeChild(rig.root);
+      rig.destroy();
+      this.unitRigs.delete(id);
     }
 
-    // 弹道层
+    // 弹道层：像素能量弹 Sprite（职业主题色染色 + 速度矢量朝向旋转）
     live.clear();
-    for (const projectile of frame.projectiles) {
-      live.add(projectile.id);
-      let view = this.projectileViews.get(projectile.id);
-      if (!view) {
-        const teamId = teamByUnitId.get(projectile.ownerId);
-        const color =
-          teamId === undefined
-            ? PROJECTILE_FALLBACK_COLOR
-            : resolveTeamColor(teamId);
-        view = createProjectileView(projectile.radius, color);
-        this.projectileViews.set(projectile.id, view);
-        projectileLayer.addChild(view);
+    const orbTexture = this.assets.getProjectileOrbTexture();
+    if (orbTexture) {
+      for (const projectile of frame.projectiles) {
+        live.add(projectile.id);
+        let view = this.projectileViews.get(projectile.id);
+        if (!view) {
+          view = createNearestSprite(orbTexture);
+          view.anchor.set(0.5);
+          view.tint = resolveProjectileTint(
+            archetypeByUnitId.get(projectile.ownerId),
+          );
+          this.projectileViews.set(projectile.id, view);
+          projectileLayer.addChild(view);
+        }
+        view.scale.set(computeProjectileScale(projectile.radius, orbTexture.width));
+        view.rotation = resolveProjectileRotation(projectile.vx, projectile.vy);
+        view.position.set(projectile.x, projectile.y);
       }
-      view.position.set(projectile.x, projectile.y);
     }
     for (const [id, view] of this.projectileViews) {
       if (live.has(id)) continue;
       projectileLayer.removeChild(view);
-      view.destroy({ context: true });
+      view.destroy({ texture: false, textureSource: false, context: true });
       this.projectileViews.delete(id);
     }
   }

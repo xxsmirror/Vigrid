@@ -10,7 +10,13 @@ import {
   scaleHitstopMs,
   type BattlePlayerResetReason,
 } from '../src/client/playback/BattlePlayer';
-import { FloatingTextModel, computeTextAlpha, computeTextScale, laneOffsetPx } from '../src/client/stage/vfx/floatingText';
+import {
+  FloatingTextModel,
+  computeTextAlpha,
+  computeTextScale,
+  floatingTextZonePx,
+  laneOffsetPx,
+} from '../src/client/stage/vfx/floatingText';
 import { HitFlashTracker } from '../src/client/stage/vfx/hitFlash';
 import {
   HitFeelDirector,
@@ -867,6 +873,50 @@ describe('FloatingTextModel', () => {
     expect(laneOffsetPx(2)).toEqual({ x: -14, y: -16 });
     expect(laneOffsetPx(3)).toEqual({ x: 28, y: -32 });
     expect(laneOffsetPx(4)).toEqual({ x: 0, y: 0 });
+  });
+
+  it('assigns fixed category zones so same-frame damage, trauma, shield and heal never overlap', () => {
+    const zones = VFX_CONFIG.floatingText.zones;
+    expect(floatingTextZonePx('normal')).toEqual({ x: 0, y: 0 });
+    expect(floatingTextZonePx('trauma').x).toBeGreaterThan(20);
+    expect(floatingTextZonePx('shield').x).toBeLessThan(-20);
+    expect(floatingTextZonePx('heal').y).toBeLessThan(-20);
+
+    const model = new FloatingTextModel();
+    const anchor = {
+      anchorId: 'mage-b',
+      x: 300,
+      y: 250,
+    };
+    const damage = model.spawn({ ...anchor, text: '-48', kind: 'normal' });
+    const trauma = model.spawn({ ...anchor, text: '创伤+6', kind: 'trauma' });
+    const shield = model.spawn({ ...anchor, text: '盾-22', kind: 'shield' });
+    const heal = model.spawn({ ...anchor, text: '+30', kind: 'heal' });
+
+    expect(damage.x).toBe(300 + zones.normal.x);
+    expect(damage.y).toBe(250 + zones.normal.y);
+    expect(trauma.x).toBe(300 + zones.trauma.x);
+    expect(trauma.y).toBe(250 + zones.trauma.y);
+    expect(shield.x).toBe(300 + zones.shield.x);
+    expect(shield.y).toBe(250 + zones.shield.y);
+    expect(heal.x).toBe(300 + zones.heal.x);
+    expect(heal.y).toBe(250 + zones.heal.y);
+
+    // 同帧四项彼此保持足够间距（不同类别互不挤占错位 lane）。
+    const items = [damage, trauma, shield, heal];
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        expect(Math.hypot(items[i]!.x - items[j]!.x, items[i]!.y - items[j]!.y))
+          .toBeGreaterThanOrEqual(25);
+      }
+    }
+
+    // 同类别短窗口内继续递增错位，且不影响其它类别的分区起点。
+    const secondDamage = model.spawn({ ...anchor, text: '-12', kind: 'normal' });
+    expect(secondDamage.x).toBe(300 + zones.normal.x + VFX_CONFIG.floatingText.laneOffsetX);
+    expect(secondDamage.y).toBe(250 + zones.normal.y - VFX_CONFIG.floatingText.laneOffsetY);
+    const secondTrauma = model.spawn({ ...anchor, text: '创伤+2', kind: 'trauma' });
+    expect(secondTrauma.x).toBe(300 + zones.trauma.x + VFX_CONFIG.floatingText.laneOffsetX);
   });
 });
 

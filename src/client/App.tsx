@@ -140,10 +140,6 @@ export function App() {
       seed: replay.seed,
       onHitstopRequest: (durationMs) => player.requestHitstop(durationMs),
     });
-    // 事件流驱动特效；seek / replay 静默重置，立刻清空残余顿帧外的全部视觉状态。
-    const unsubscribeEvent = player.onEvent((event) => vfx.handleEvent(event));
-    const unsubscribeReset = player.onReset(() => vfx.reset());
-
     const arena = new ArenaApp({
       container: host,
       arena: BALANCE.arena,
@@ -157,6 +153,13 @@ export function App() {
         vfx.setFrame(frame);
         return frame;
       },
+    });
+
+    // 事件流驱动特效；seek / replay 静默重置，立刻清空残余特效与角色骨架。
+    const unsubscribeEvent = player.onEvent((event) => vfx.handleEvent(event));
+    const unsubscribeReset = player.onReset(() => {
+      vfx.reset();
+      arena.resetStage();
     });
 
     void arena.init().catch((error: unknown) => {

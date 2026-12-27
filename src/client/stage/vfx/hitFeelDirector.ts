@@ -3,6 +3,7 @@ import { createMulberry32 } from '../../../core/prng';
 import type { DamageResult } from '../../../types/combat';
 import type {
   BattleEvent,
+  CastActivateEvent,
   DamageEvent,
   HealEvent,
   UnitDeathEvent,
@@ -13,18 +14,29 @@ import type {
   UnitSnapshot,
 } from '../../../types/snapshot';
 import type { ArenaConfig } from '../../../types/spatial';
+import type { PoolSkillDef } from '../../../types/skills';
 import type {
   InterpolatedFrame,
   InterpolatedUnit,
 } from '../../playback/interpolator';
+import { resolveArchetypeTheme } from '../assets/archetypeTheme';
+import { resolveRigStyle } from '../rig/rigKinematics';
+import { AfterimageSystem, type Afterimage } from './afterimage';
+import { CrossStarSystem, type CrossStar } from './crossStar';
 import { FloatingTextModel, type FloatingTextItem } from './floatingText';
 import { HitFlashTracker } from './hitFlash';
+import {
+  LandingDustSystem,
+  LandingTracker,
+  type DustParticle,
+} from './landingDust';
 import {
   ParticleSystem,
   type Particle,
   type ShockwaveRing,
 } from './particles';
 import { DirectionalShake, type ShakeOffset } from './screenShake';
+import { SlashArcSystem, type SlashArc } from './slashArc';
 import { normalizeDirection, type DirectionVec } from './vfxMath';
 import { VFX_CONFIG, type ImpactTier } from './vfxConfig';
 
@@ -41,8 +53,39 @@ const DEFAULT_VFX_SEED = 0x51f15e;
 const TEXT_ANCHOR_OFFSET_Y = -26;
 const SHIELD_RING_COLOR = VFX_CONFIG.particles.ringShieldColor;
 
+const SKILL_BY_ID: ReadonlyMap<string, PoolSkillDef> = new Map(
+  SKILL_POOL.map((skill) => [skill.id, skill]),
+);
+
+/** 演出分流风格：近战挥砍（巨型新月刀光）vs 远程施法（星芒 + 能量弹）。 */
+export type CastVisualStyle = 'melee' | 'ranged';
+
 export function isBasicSkillId(skillId: string | null): boolean {
   return skillId !== null && BASIC_SKILL_IDS.has(skillId);
+}
+
+/**
+ * 按技能效果形态分流远近战特效：
+ * - melee / 带伤害的 dash / 召唤物普攻 → 近战新月刀光；
+ * - projectile / zone / heal / shield / summon / status / cleanse / 纯位移 → 远程施法闪光；
+ * - 未知技能 id 回退到施法者骨架风格（MAGE / PRIEST / NECROMANCER 为 caster）。
+ */
+export function classifyCastVisualStyle(
+  casterArchetypeId: string | null,
+  skillId: string,
+): CastVisualStyle {
+  if (skillId === SUMMON_BASIC_SKILL_ID) return 'melee';
+  const def = SKILL_BY_ID.get(skillId);
+  if (def) {
+    if (def.effect.kind === 'melee') return 'melee';
+    if (def.effect.kind === 'dash') {
+      return def.effect.damage !== undefined ? 'melee' : 'ranged';
+    }
+    return 'ranged';
+  }
+  return resolveRigStyle(casterArchetypeId ?? 'SUMMON') === 'caster'
+    ? 'ranged'
+    : 'melee';
 }
 
 /**
@@ -100,6 +143,7 @@ interface ActorPoint {
 
 interface KnownActor extends ActorPoint {
   readonly shield: number;
+  readonly archetypeId: string;
 }
 
 export interface HitFeelDirectorOptions {
@@ -128,6 +172,11 @@ export class HitFeelDirector {
   private readonly shake = new DirectionalShake();
   private readonly flash = new HitFlashTracker();
   private readonly particles: ParticleSystem;
+  private readonly slashArcs = new SlashArcSystem();
+  private readonly crossStars = new CrossStarSystem();
+  private readonly afterimages = new AfterimageSystem();
+  private readonly landingDust: LandingDustSystem;
+  private readonly landingTracker = new LandingTracker();
   private readonly texts = new FloatingTextModel();
   private readonly lastKnown = new Map<string, KnownActor>();
   private frame: InterpolatedFrame | null = null;
@@ -142,6 +191,9 @@ export class HitFeelDirector {
         ? Math.trunc(options.seed) >>> 0
         : DEFAULT_VFX_SEED;
     this.particles = new ParticleSystem(createMulberry32(seed));
+    this.landingDust = new LandingDustSystem(
+      createMulberry32((seed ^ 0x9e3779b9) >>> 0),
+    );
   }
 
   /** 每个渲染帧同步最新插值帧（仅作快照缺失时的定位兜底，不做逐帧拷贝）。 */
@@ -156,7 +208,37 @@ export class HitFeelDirector {
         vy: unit.vy,
         facing: unit.facing,
         shield: unit.shield,
+        archetypeId: unit.archetypeId,
       });
+    }
+
+    // 位移残影：瞬移 / 高速位移（首帧仅建基线）。
+    this.afterimages.observe(
+      frame.units.map((unit) => ({
+        unitId: unit.id,
+        archetypeId: unit.archetypeId,
+        x: unit.x,
+        y: unit.y,
+        vx: unit.vx,
+        vy: unit.vy,
+        facing: unit.facing,
+        teleported: unit.teleported,
+        z: unit.z,
+        actionState: unit.actionState,
+      })),
+    );
+
+    // 伪 Z 轴落地烟尘：仅 prevZ > 0 && z === 0 的瞬间触发。
+    const landings = this.landingTracker.observe(
+      frame.units.map((unit) => ({
+        id: unit.id,
+        x: unit.x,
+        y: unit.y,
+        z: unit.z,
+      })),
+    );
+    for (const landing of landings) {
+      this.landingDust.spawnLanding(landing.x, landing.y);
     }
   }
 
@@ -165,6 +247,9 @@ export class HitFeelDirector {
     switch (event.type) {
       case 'DAMAGE':
         this.handleDamage(event);
+        break;
+      case 'CAST_ACTIVATE':
+        this.handleCastActivate(event);
         break;
       case 'WALL_SLAM':
         this.handleWallSlam(event);
@@ -186,6 +271,10 @@ export class HitFeelDirector {
     this.shake.update(realDtMs);
     this.flash.update(realDtMs);
     this.particles.update(realDtMs);
+    this.slashArcs.update(realDtMs);
+    this.crossStars.update(realDtMs);
+    this.afterimages.update(realDtMs);
+    this.landingDust.update(realDtMs);
     this.texts.update(realDtMs);
   }
 
@@ -194,6 +283,11 @@ export class HitFeelDirector {
     this.shake.reset();
     this.flash.clear();
     this.particles.clear();
+    this.slashArcs.clear();
+    this.crossStars.clear();
+    this.afterimages.clear();
+    this.landingDust.clear();
+    this.landingTracker.reset();
     this.texts.clear();
     this.lastKnown.clear();
     this.frame = null;
@@ -217,6 +311,22 @@ export class HitFeelDirector {
 
   getRings(): readonly ShockwaveRing[] {
     return this.particles.getRings();
+  }
+
+  getSlashArcs(): readonly SlashArc[] {
+    return this.slashArcs.getArcs();
+  }
+
+  getCrossStars(): readonly CrossStar[] {
+    return this.crossStars.getStars();
+  }
+
+  getAfterimages(): readonly Afterimage[] {
+    return this.afterimages.getImages();
+  }
+
+  getDustParticles(): readonly DustParticle[] {
+    return this.landingDust.getParticles();
   }
 
   private requestHitstop(durationMs: number): void {
@@ -264,6 +374,23 @@ export class HitFeelDirector {
         );
       }
       this.spawnImpactParticles(tier, targetPoint.x, targetPoint.y, direction);
+      const casterArchetype = event.sourceId
+        ? this.resolveArchetypeAt(event.tick, event.sourceId)
+        : null;
+      const rangedHit = this.isRangedHit(event, casterArchetype);
+      if (tier === 'crit' || tier === 'heavy') {
+        const starCfg = VFX_CONFIG.crossStar;
+        this.crossStars.spawn({
+          x: targetPoint.x,
+          y: targetPoint.y - starCfg.offsetY,
+          color: rangedHit ? resolveArchetypeTheme(casterArchetype ?? 'SUMMON').glow : starCfg.color,
+          sizePx: tier === 'crit' ? starCfg.critSizePx : starCfg.heavySizePx,
+          lifetimeMs:
+            tier === 'crit' ? starCfg.critLifetimeMs : starCfg.heavyLifetimeMs,
+        });
+      } else if (rangedHit) {
+        this.spawnRangedHitStar(targetPoint, casterArchetype);
+      }
     }
 
     // 暴击等更高优先级等级击碎护盾时，仍补上青白扩散环与碎片。
@@ -287,6 +414,66 @@ export class HitFeelDirector {
     if (result.traumaAdd > 0) {
       this.spawnText(event.targetId, targetPoint, `创伤+${result.traumaAdd}`, 'trauma');
     }
+  }
+
+  /** 判定伤害是否来自远程能量弹 / 远程法术（用于命中星芒分流）。 */
+  private isRangedHit(
+    event: DamageEvent,
+    casterArchetype: string | null,
+  ): boolean {
+    if (event.sourceKind === 'projectile' || event.sourceKind === 'zone') return true;
+    if (event.sourceKind !== 'skill') return false;
+    return classifyCastVisualStyle(casterArchetype, event.skillId ?? '') === 'ranged';
+  }
+
+  /** 远程施法/命中星芒（替代近战新月刀光），按施法者职业辉光染色。 */
+  private spawnRangedHitStar(
+    point: ActorPoint,
+    casterArchetype: string | null,
+  ): void {
+    const cfg = VFX_CONFIG.crossStar;
+    this.crossStars.spawn({
+      x: point.x,
+      y: point.y - cfg.offsetY,
+      color: resolveArchetypeTheme(casterArchetype ?? 'SUMMON').glow,
+      sizePx: cfg.rangedHitSizePx,
+      lifetimeMs: cfg.rangedHitLifetimeMs,
+    });
+  }
+
+  /**
+   * 技能进入 active 瞬间按远近战分流：
+   * - 近战攻击 / 近战技能：在施法者前方甩出按职业主题色染色的巨型新月刀光；
+   * - 远程施法（法杖前推/抬举发光）：不触发新月剑气，改为施法星芒 + 能量弹。
+   */
+  private handleCastActivate(event: CastActivateEvent): void {
+    const point = this.resolvePointAt(event.tick, event.casterId);
+    if (!point) return;
+    const archetypeId = this.resolveArchetypeAt(event.tick, event.casterId);
+    const theme = resolveArchetypeTheme(archetypeId ?? 'SUMMON');
+    if (classifyCastVisualStyle(archetypeId, event.skillId) === 'ranged') {
+      const cfg = VFX_CONFIG.crossStar;
+      this.crossStars.spawn({
+        x: point.x + Math.cos(point.facing) * cfg.castForwardPx,
+        y: point.y - cfg.offsetY + Math.sin(point.facing) * cfg.castForwardPx * 0.5,
+        color: theme.glow,
+        sizePx: cfg.castSizePx,
+        lifetimeMs: cfg.castLifetimeMs,
+      });
+      return;
+    }
+    const cfg = VFX_CONFIG.slashArc;
+    // 确定性抖动：同一 tick 的多次施法按施法者 id 哈希区分角度，保证回放一致。
+    const jitterSeed = hashString(`${event.casterId}:${event.skillId}`);
+    const jitterNorm = ((jitterSeed % 1000) / 999) * 2 - 1;
+    this.slashArcs.spawn({
+      x: point.x,
+      y: point.y - cfg.offsetY,
+      angleRad: point.facing + jitterNorm * cfg.angleJitterRad,
+      color: theme.slash,
+      sizePx: archetypeId === 'SUMMON' ? cfg.summonSizePx : cfg.baseSizePx,
+      lifetimeMs: cfg.lifetimeMs,
+    });
   }
 
   private handleWallSlam(event: WallSlamEvent): void {
@@ -565,6 +752,29 @@ export class HitFeelDirector {
     return unit ? unit.shield : null;
   }
 
+  /** 按事件 tick 解析单位职业 id（frames → 当前帧 → lastKnown），未知返回 null。 */
+  private resolveArchetypeAt(tick: number, unitId: string): string | null {
+    const frames = this.frames;
+    if (frames && frames.length > 0) {
+      const index = Math.max(0, Math.min(frames.length - 1, Math.trunc(tick)));
+      const offsets = [0, -1, 1];
+      for (const offset of offsets) {
+        const frame = frames[index + offset];
+        if (!frame) continue;
+        const unit = frame.units.find((entry) => entry.id === unitId);
+        if (unit) return unit.archetypeId;
+      }
+    }
+
+    const live = this.findInFrame(this.frame, unitId);
+    if (live) return live.archetypeId;
+
+    const known = this.lastKnown.get(unitId);
+    if (known) return known.archetypeId;
+
+    return null;
+  }
+
   private resolvePointAt(tick: number, unitId: string): ActorPoint | null {
     const frames = this.frames;
     if (frames && frames.length > 0) {
@@ -594,6 +804,14 @@ export class HitFeelDirector {
     if (!frame) return null;
     return frame.units.find((entry) => entry.id === unitId) ?? null;
   }
+}
+
+function hashString(value: string): number {
+  let hash = 0;
+  for (let i = 0; i < value.length; i++) {
+    hash = (Math.imul(hash, 31) + value.charCodeAt(i)) >>> 0;
+  }
+  return hash;
 }
 
 function pointFromSnapshot(unit: UnitSnapshot): ActorPoint {
